@@ -1,0 +1,217 @@
+package com.tripplanner.app.data.collaboration
+
+import android.util.Base64
+import com.tripplanner.app.BuildConfig
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class CloudSession(
+    val token: String,
+    val uid: String,
+    val email: String,
+    val displayName: String,
+    val expiresAt: Long
+)
+
+data class CloudMember(
+    val uid: String,
+    val email: String,
+    val displayName: String,
+    val role: String
+)
+
+data class CloudInvite(
+    val id: String,
+    val email: String,
+    val tripId: String = "",
+    val title: String = "",
+    val ownerName: String = "",
+    val ownerEmail: String = ""
+)
+
+data class CloudTrip(
+    val id: String,
+    val ownerUid: String,
+    val title: String,
+    val snapshot: String,
+    val revision: Long,
+    val updatedAt: Long,
+    val role: String,
+    val members: List<CloudMember>,
+    val pendingInvites: List<CloudInvite>
+)
+
+class TripCollaborationApiException(
+    val statusCode: Int,
+    message: String,
+    val conflictTrip: CloudTrip? = null
+) : Exception(message)
+
+class TripCollaborationApi {
+    private val baseUrl = BuildConfig.TRIP_API_BASE_URL.trimEnd('/')
+
+    suspend fun createSession(googleIdToken: String): CloudSession = withContext(Dispatchers.IO) {
+        val response = request(
+            method = "POST",
+            path = "/api/v1/session",
+            body = JSONObject().put("id_token", googleIdToken)
+        )
+        CloudSession(
+            token = response.getString("token"),
+            uid = response.getString("uid"),
+            email = response.getString("email"),
+            displayName = response.optString("displayName"),
+            expiresAt = response.getLong("expiresAt")
+        )
+    }
+
+    suspend fun revokeSession(token: String) = withContext(Dispatchers.IO) {
+        request("DELETE", "/api/v1/session", token = token)
+        Unit
+    }
+
+    suspend fun createTrip(token: String, title: String, snapshot: String): CloudTrip = withContext(Dispatchers.IO) {
+        parseTrip(request(
+            "POST", "/api/v1/trips", token,
+            JSONObject().put("title", title).put("snapshot", snapshot)
+        ))
+    }
+
+    suspend fun listTrips(token: String): List<CloudTrip> = withContext(Dispatchers.IO) {
+        val response = request("GET", "/api/v1/trips", token = token)
+        val trips = response.optJSONArray("trips") ?: JSONArray()
+        (0 until trips.length()).map { parseTrip(trips.getJSONObject(it)) }
+    }
+
+    suspend fun updateTrip(
+        token: String,
+        tripId: String,
+        revision: Long,
+        title: String,
+        snapshot: String
+    ): CloudTrip = withContext(Dispatchers.IO) {
+        parseTrip(request(
+            "PUT", "/api/v1/trips/${tripId.urlPathPart()}", token,
+            JSONObject().put("revision", revision).put("title", title).put("snapshot", snapshot)
+        ))
+    }
+
+    suspend fun invite(token: String, tripId: String, email: String): CloudInvite = withContext(Dispatchers.IO) {
+        val response = request(
+            "POST", "/api/v1/trips/${tripId.urlPathPart()}/invites", token,
+            JSONObject().put("email", email.trim())
+        )
+        CloudInvite(response.getString("id"), response.getString("email"))
+    }
+
+    suspend fun revokeInvite(token: String, tripId: String, inviteId: String) = withContext(Dispatchers.IO) {
+        request("DELETE", "/api/v1/trips/${tripId.urlPathPart()}/invites/${inviteId.urlPathPart()}", token)
+        Unit
+    }
+
+    suspend fun removeMember(token: String, tripId: String, memberUid: String) = withContext(Dispatchers.IO) {
+        request("DELETE", "/api/v1/trips/${tripId.urlPathPart()}/members/${memberUid.urlPathPart()}", token)
+        Unit
+    }
+
+    suspend fun listInvites(token: String): List<CloudInvite> = withContext(Dispatchers.IO) {
+        val response = request("GET", "/api/v1/invites", token = token)
+        val invites = response.optJSONArray("invites") ?: JSONArray()
+        (0 until invites.length()).map { index ->
+            val invite = invites.getJSONObject(index)
+            CloudInvite(
+                id = invite.getString("id"),
+                email = invite.getString("email"),
+                tripId = invite.getString("tripId"),
+                title = invite.optString("title"),
+                ownerName = invite.optString("ownerName"),
+                ownerEmail = invite.optString("ownerEmail")
+            )
+        }
+    }
+
+    suspend fun acceptInvite(token: String, inviteId: String): CloudTrip = withContext(Dispatchers.IO) {
+        parseTrip(request("POST", "/api/v1/invites/${inviteId.urlPathPart()}/accept", token))
+    }
+
+    private fun request(
+        method: String,
+        path: String,
+        token: String? = null,
+        body: JSONObject? = null
+    ): JSONObject {
+        if (baseUrl.isBlank()) throw IllegalStateException("Trip sharing API address is not configured")
+        val connection = URL(baseUrl + path).openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = method
+            connection.connectTimeout = 12_000
+            connection.readTimeout = 18_000
+            connection.setRequestProperty("Accept", "application/json")
+            token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
+            if (body != null) {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(body.toString()) }
+            }
+            val status = connection.responseCode
+            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+            val responseText = stream?.use { input ->
+                BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText()
+            }.orEmpty()
+            val response = runCatching { JSONObject(responseText) }.getOrDefault(JSONObject())
+            if (status !in 200..299) {
+                val detail = response.opt("detail")
+                val message = when (detail) {
+                    is String -> detail
+                    is JSONObject -> detail.optString("message", "Request failed")
+                    else -> "Request failed ($status)"
+                }
+                val conflict = if (status == 409 && detail is JSONObject) {
+                    detail.optJSONObject("trip")?.let(::parseTrip)
+                } else null
+                throw TripCollaborationApiException(status, message, conflict)
+            }
+            return response
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun parseTrip(json: JSONObject): CloudTrip {
+        val membersJson = json.optJSONArray("members") ?: JSONArray()
+        val members = (0 until membersJson.length()).map { index ->
+            val member = membersJson.getJSONObject(index)
+            CloudMember(
+                uid = member.getString("uid"),
+                email = member.getString("email"),
+                displayName = member.optString("display_name", member.optString("displayName")),
+                role = member.getString("role")
+            )
+        }
+        val pendingJson = json.optJSONArray("pendingInvites") ?: JSONArray()
+        val pending = (0 until pendingJson.length()).map { index ->
+            val invite = pendingJson.getJSONObject(index)
+            CloudInvite(invite.getString("id"), invite.getString("email"))
+        }
+        return CloudTrip(
+            id = json.getString("id"),
+            ownerUid = json.getString("ownerUid"),
+            title = json.getString("title"),
+            snapshot = json.getString("snapshot"),
+            revision = json.getLong("revision"),
+            updatedAt = json.getLong("updatedAt"),
+            role = json.getString("role"),
+            members = members,
+            pendingInvites = pending
+        )
+    }
+
+    private fun String.urlPathPart(): String =
+        Base64.encodeToString(toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+}

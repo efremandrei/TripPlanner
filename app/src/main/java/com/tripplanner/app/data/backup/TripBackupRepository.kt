@@ -24,6 +24,11 @@ data class BackupOperationResult(
     val file: File? = null
 )
 
+data class SharedTripSnapshotResult(
+    val tripId: Long,
+    val objectIds: Map<String, Long>
+)
+
 class TripBackupRepository(
     context: Context,
     private val database: TripPlannerDatabase,
@@ -161,6 +166,107 @@ class TripBackupRepository(
     }
 
     fun exportDirectoryPath(): String = exportDirectory.absolutePath
+
+    suspend fun buildSharedTripSnapshot(
+        tripId: Long,
+        cloudObjectIdByLocalId: Map<Long, String>
+    ): String? {
+        val editableTrip = tripRepository.getEditableTrip(tripId) ?: return null
+        val tripJson = JSONObject()
+            .put("title", editableTrip.trip.title)
+            .put("destination", editableTrip.trip.destination)
+            .put("startDate", editableTrip.trip.startDate)
+            .put("endDate", editableTrip.trip.endDate)
+            .put("isArchived", editableTrip.trip.isArchived)
+        val objectsJson = JSONArray(editableTrip.objects.map { item ->
+            val cloudId = cloudObjectIdByLocalId[item.id]
+                ?: error("Shared trip is missing a stable item ID")
+            val attributes = JSONObject()
+            item.attributes.forEach { (attribute, value) -> attributes.put(attribute.name, value) }
+            JSONObject()
+                .put("id", cloudId)
+                .put("type", item.type.name)
+                .put("name", item.name)
+                .put("priorityOrder", item.priorityOrder)
+                .put("attributes", attributes)
+                .put("relatedObjectIds", JSONArray(item.relatedObjectIds.mapNotNull(cloudObjectIdByLocalId::get)))
+        })
+        return JSONObject()
+            .put("formatVersion", 1)
+            .put("exportType", SHARED_TRIP_EXPORT_TYPE)
+            .put("trip", tripJson)
+            .put("objects", objectsJson)
+            .toString()
+    }
+
+    suspend fun applySharedTripSnapshot(
+        snapshot: String,
+        existingTripId: Long?,
+        localObjectIdsByCloudId: Map<String, Long>
+    ): SharedTripSnapshotResult {
+        val backupJson = JSONObject(snapshot)
+        require(backupJson.optString("exportType") == SHARED_TRIP_EXPORT_TYPE) {
+            "This shared trip has an unsupported format"
+        }
+        val tripJson = backupJson.getJSONObject("trip")
+        val objectsJson = backupJson.getJSONArray("objects")
+        var nextTemporaryId = -1L
+        val cloudIds = (0 until objectsJson.length()).map { objectsJson.getJSONObject(it).getString("id") }
+        require(cloudIds.distinct().size == cloudIds.size) { "Shared trip contains duplicate item IDs" }
+        val cloudToDraftId = cloudIds.associateWith { cloudId ->
+            localObjectIdsByCloudId[cloudId] ?: nextTemporaryId--
+        }
+        val drafts = (0 until objectsJson.length()).map { index ->
+            val objectJson = objectsJson.getJSONObject(index)
+            val attributesJson = objectJson.optJSONObject("attributes") ?: JSONObject()
+            val attributes = attributesJson.keys().asSequence().associate { attributeName ->
+                TripObjectAttribute.valueOf(attributeName) to attributesJson.getString(attributeName)
+            }
+            val relatedIds = objectJson.optJSONArray("relatedObjectIds") ?: JSONArray()
+            TripObjectDraft(
+                id = cloudToDraftId.getValue(objectJson.getString("id")),
+                type = TripObjectType.valueOf(objectJson.getString("type")),
+                name = objectJson.getString("name"),
+                priorityOrder = objectJson.getInt("priorityOrder"),
+                attributes = attributes,
+                relatedObjectIds = (0 until relatedIds.length())
+                    .mapNotNull { cloudToDraftId[relatedIds.getString(it)] }
+                    .toSet()
+            )
+        }
+        val destination = tripJson.optString("destination", tripJson.optString("title", "Shared trip"))
+        val createdTripId = if (existingTripId == null) {
+            tripRepository.createTrip(
+                destination = destination,
+                startDate = tripJson.optString("startDate"),
+                endDate = tripJson.optString("endDate"),
+                objects = drafts
+            ).tripId
+        } else {
+            tripRepository.updateTrip(
+                tripId = existingTripId,
+                destination = destination,
+                startDate = tripJson.optString("startDate"),
+                endDate = tripJson.optString("endDate"),
+                objects = drafts
+            ).tripId
+        }
+        val isArchived = tripJson.optBoolean("isArchived", false)
+        if (isArchived) {
+            database.tripDao().archiveTrip(createdTripId, System.currentTimeMillis())
+        } else {
+            database.tripDao().restoreTrip(createdTripId, System.currentTimeMillis())
+        }
+        val savedObjectsByPriority = tripRepository.getEditableTrip(createdTripId)
+            ?.objects?.associateBy { it.priorityOrder }.orEmpty()
+        val savedCloudObjectIds = (0 until objectsJson.length()).associate { index ->
+            val objectJson = objectsJson.getJSONObject(index)
+            val savedLocalId = savedObjectsByPriority[objectJson.getInt("priorityOrder")]?.id
+                ?: error("A shared trip item could not be synchronized")
+            objectJson.getString("id") to savedLocalId
+        }
+        return SharedTripSnapshotResult(createdTripId, savedCloudObjectIds)
+    }
 
     fun wholeDatabaseExportFileName(): String {
         return "trip-planner-whole-db-${timestamp()}.json"
@@ -1442,6 +1548,7 @@ class TripBackupRepository(
     }
 
     private companion object {
+        const val SHARED_TRIP_EXPORT_TYPE = "tripplanner-shared-trip"
         const val FORMAT_VERSION = 1
         const val EXPORT_DIRECTORY_NAME = "trip-planner-exports"
         const val EXPORT_TYPE_WHOLE_DATABASE = "whole-database"

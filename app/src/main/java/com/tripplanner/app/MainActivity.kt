@@ -112,6 +112,13 @@ import com.tripplanner.app.data.auth.AuthRepository
 import com.tripplanner.app.data.auth.AuthProvider
 import com.tripplanner.app.data.auth.AuthOperationResult
 import com.tripplanner.app.data.auth.AuthSession
+import com.tripplanner.app.data.collaboration.TripCollaborationApi
+import com.tripplanner.app.data.collaboration.TripCollaborationApiException
+import com.tripplanner.app.data.collaboration.TripCloudTokenStore
+import com.tripplanner.app.data.collaboration.TripCloudLinkStore
+import com.tripplanner.app.data.collaboration.TripCloudSyncManager
+import com.tripplanner.app.data.collaboration.CloudTrip
+import com.tripplanner.app.data.collaboration.CloudInvite
 import com.tripplanner.app.data.backup.TripBackupRepository
 import com.tripplanner.app.data.google.GoogleApiSku
 import com.tripplanner.app.data.google.GooglePlaceDetails
@@ -276,9 +283,28 @@ private suspend fun requestGoogleCredential(
 
     return try {
         val googleCredential = GoogleIdTokenCredential.createFrom(credential.data)
-        authRepository.linkGoogleAccount(
+        val linked = authRepository.linkGoogleAccount(
             accountId = googleCredential.id,
             displayName = googleCredential.displayName ?: googleCredential.id
+        )
+        val googleIdToken = googleCredential.idToken
+        if (linked.session == null || googleIdToken.isBlank()) return linked
+        runCatching {
+            val cloudSession = TripCollaborationApi().createSession(googleIdToken)
+            TripCloudTokenStore(activity.applicationContext).save(cloudSession.token)
+        }.fold(
+            onSuccess = {
+                AuthOperationResult(
+                    session = linked.session,
+                    errorMessage = "Google account linked; trip sharing is ready"
+                )
+            },
+            onFailure = { error ->
+                AuthOperationResult(
+                    session = linked.session,
+                    errorMessage = "Google account linked; trip sharing could not connect: ${error.message ?: "service unavailable"}"
+                )
+            }
         )
     } catch (_: GoogleIdTokenParsingException) {
         AuthOperationResult(errorMessage = "Google returned an invalid ID token")
@@ -323,6 +349,8 @@ private fun TripPlannerApp(onStartupReady: () -> Unit = {}) {
     var showAbout by rememberSaveable { mutableStateOf(false) }
     val activity = context as? Activity
     val authRepository = remember(context) { AuthRepository(context.applicationContext) }
+    val cloudTokenStore = remember(context) { TripCloudTokenStore(context.applicationContext) }
+    val collaborationApi = remember { TripCollaborationApi() }
     val database = (context.applicationContext as TripPlannerApplication).database
     val appCoroutineScope = rememberCoroutineScope()
     val startupBackupRepository = remember(database) {
@@ -347,6 +375,11 @@ private fun TripPlannerApp(onStartupReady: () -> Unit = {}) {
     }
 
     fun signOut() {
+        val cloudToken = cloudTokenStore.get()
+        cloudTokenStore.clear()
+        if (!cloudToken.isNullOrBlank()) {
+            appCoroutineScope.launch { runCatching { collaborationApi.revokeSession(cloudToken) } }
+        }
         val session = authSession
         val hostActivity = activity
         if (session?.hasLinkedGoogleAccount == true && hostActivity != null) {
@@ -424,6 +457,11 @@ private fun TripPlannerApp(onStartupReady: () -> Unit = {}) {
                             }
                         },
                         onUnlinkGoogleAccount = {
+                            val cloudToken = cloudTokenStore.get()
+                            cloudTokenStore.clear()
+                            if (!cloudToken.isNullOrBlank()) {
+                                appCoroutineScope.launch { runCatching { collaborationApi.revokeSession(cloudToken) } }
+                            }
                             val hostActivity = activity
                             if (hostActivity != null) {
                                 appCoroutineScope.launch {
@@ -445,6 +483,7 @@ private fun TripPlannerApp(onStartupReady: () -> Unit = {}) {
                         authSession = session,
                         appSkin = appSkin,
                         onAppSkinChange = { appSkin = it },
+                        tokenStore = cloudTokenStore,
                         onSignOut = ::signOut,
                         onBack = { screen = Screen.MainMenu },
                         onNewTrip = {
@@ -469,6 +508,7 @@ private fun TripPlannerApp(onStartupReady: () -> Unit = {}) {
 
                     Screen.PlanNewTrip -> PlanNewTripScreen(
                         authSession = session,
+                        cloudTokenStore = cloudTokenStore,
                         appSkin = appSkin,
                         onAppSkinChange = { appSkin = it },
                         editingTripId = editingTripId,
@@ -967,7 +1007,8 @@ private fun TripManagementScreen(
     onSignOut: () -> Unit,
     onBack: () -> Unit,
     onNewTrip: () -> Unit,
-    onEditTrip: (Long) -> Unit
+    onEditTrip: (Long) -> Unit,
+    tokenStore: TripCloudTokenStore
 ) {
     val context = LocalContext.current
     val database = (context.applicationContext as TripPlannerApplication).database
@@ -982,7 +1023,19 @@ private fun TripManagementScreen(
         )
     }
     val coroutineScope = rememberCoroutineScope()
+    val linkStore = remember(context) { TripCloudLinkStore(context.applicationContext) }
+    val collaborationApi = remember { TripCollaborationApi() }
+    val syncManager = remember(authSession.accountId, database, tokenStore, linkStore) {
+        TripCloudSyncManager(authSession.accountId, database, backupRepository, tokenStore, linkStore)
+    }
     var tripBackupStatus by rememberSaveable { mutableStateOf<String?>(null) }
+    var cloudTrips by remember { mutableStateOf<List<CloudTrip>>(emptyList()) }
+    var pendingInvites by remember { mutableStateOf<List<CloudInvite>>(emptyList()) }
+    var showPendingInvites by rememberSaveable { mutableStateOf(false) }
+    var shareTripId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var shareTrip by remember { mutableStateOf<CloudTrip?>(null) }
+    var inviteEmail by rememberSaveable { mutableStateOf("") }
+    var inviteStatus by remember { mutableStateOf<String?>(null) }
     var pendingTripExportId by rememberSaveable { mutableStateOf<Long?>(null) }
     val exportTripLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -1023,14 +1076,45 @@ private fun TripManagementScreen(
     }
 
     val archivedTrips by database.tripDao().observeArchivedTripsForAccount(authSession.accountId).collectAsState(emptyList())
+    LaunchedEffect(syncManager, tokenStore) {
+        while (true) {
+            if (tokenStore.get() != null) {
+                runCatching { syncManager.syncAll() }.onSuccess { result ->
+                    if (result.imported + result.updated > 0) {
+                        tripBackupStatus = "Shared trips refreshed (${result.imported} added, ${result.updated} updated)"
+                    }
+                    if (result.conflicts > 0) tripBackupStatus = "A shared trip has edits to resolve"
+                    cloudTrips = runCatching { collaborationApi.listTrips(tokenStore.get()!!) }.getOrDefault(cloudTrips)
+                    pendingInvites = runCatching { syncManager.pendingInvites() }.getOrDefault(pendingInvites)
+                }.onFailure { /* Keep offline planning available; retry on the next pass. */ }
+            }
+            kotlinx.coroutines.delay(20_000)
+        }
+    }
     TripBrowser(trips = trips, archived = archivedTrips, status = tripBackupStatus,
         header = {
             TopAppBar(title = { Text("Plan trips") },
                 navigationIcon = { ActionIcon("Back", Icons.AutoMirrored.Outlined.ArrowBack, onClick = onBack) },
-                actions = { ThemeToggleButton(appSkin, onAppSkinChange) })
+                actions = {
+                    if (pendingInvites.isNotEmpty()) ActionIcon("Trip invitations", Icons.Outlined.MarkEmailUnread) { showPendingInvites = true }
+                    ThemeToggleButton(appSkin, onAppSkinChange)
+                })
         }, onNew = onNewTrip,
         onImport = { importTripLauncher.launch(arrayOf("application/json", "text/*", "*/*")) },
         onEdit = onEditTrip,
+        sharedTripIds = remember(trips, cloudTrips) {
+            linkStore.links(authSession.accountId).map { it.first }.toSet()
+        },
+        onShare = { id ->
+            shareTripId = id
+            inviteEmail = ""
+            inviteStatus = "Loading shared trip…"
+            coroutineScope.launch {
+                runCatching { syncManager.shareTrip(id) }
+                    .onSuccess { shareTrip = it; inviteStatus = null }
+                    .onFailure { inviteStatus = it.message ?: "Could not open sharing" }
+            }
+        },
         onExport = { tripId ->
             pendingTripExportId = tripId
             exportTripLauncher.launch("trip-planner-trip-" + tripId + ".json")
@@ -1043,6 +1127,86 @@ private fun TripManagementScreen(
                 }.onFailure { tripBackupStatus = it.message }
             }
         })
+    if (shareTripId != null) {
+        AlertDialog(
+            onDismissRequest = { shareTripId = null; shareTrip = null },
+            title = { Text("Share trip") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(shareTrip?.title ?: trips.firstOrNull { it.id == shareTripId }?.title.orEmpty())
+                    shareTrip?.let { shared ->
+                        Text("People with access", style = MaterialTheme.typography.titleSmall)
+                        shared.members.forEach { member ->
+                            Text("${member.displayName.ifBlank { member.email }}  •  ${member.role}")
+                        }
+                        if (shared.pendingInvites.isNotEmpty()) {
+                            Text("Invited", style = MaterialTheme.typography.titleSmall)
+                            shared.pendingInvites.forEach { Text("${it.email}  •  pending") }
+                        }
+                    }
+                    if (shareTrip?.role == "owner" || shareTrip == null) {
+                        OutlinedTextField(inviteEmail, { inviteEmail = it }, label = { Text("Google account email") },
+                            singleLine = true, modifier = Modifier.fillMaxWidth())
+                    }
+                    inviteStatus?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
+                    val localId = shareTripId
+                    val link = localId?.let { linkStore.get(authSession.accountId, it) }
+                    if (link?.pendingConflict == true) {
+                        Text("Both people edited this trip. Choose which version to keep.")
+                    }
+                }
+            },
+            confirmButton = {
+                if (shareTrip?.role == "editor") {
+                    TextButton(onClick = { shareTripId = null; shareTrip = null }) { Text("Done") }
+                } else {
+                    TextButton(onClick = {
+                        val id = shareTripId ?: return@TextButton
+                        val email = inviteEmail.trim()
+                        if (email.isBlank()) { inviteStatus = "Enter their Google account email"; return@TextButton }
+                        coroutineScope.launch {
+                            inviteStatus = "Sending invite…"
+                            runCatching { syncManager.invite(id, email) }
+                                .onSuccess { shareTrip = it; inviteEmail = ""; inviteStatus = "Invite sent" }
+                                .onFailure { inviteStatus = it.message ?: "Invite could not be sent" }
+                        }
+                    }) { Text("Invite") }
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val id = shareTripId
+                    if (id != null && linkStore.get(authSession.accountId, id)?.pendingConflict == true) {
+                        TextButton(onClick = { coroutineScope.launch { runCatching { syncManager.keepLocalVersion(id) }.onSuccess { inviteStatus = "Your version was shared" }.onFailure { inviteStatus = it.message } } }) { Text("Keep mine") }
+                        TextButton(onClick = { coroutineScope.launch { runCatching { syncManager.useRemoteVersion(id) }.onSuccess { inviteStatus = "Latest shared version loaded" }.onFailure { inviteStatus = it.message } } }) { Text("Use theirs") }
+                    }
+                    TextButton(onClick = { shareTripId = null; shareTrip = null }) { Text("Done") }
+                }
+            }
+        )
+    }
+    if (showPendingInvites && pendingInvites.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { showPendingInvites = false },
+            title = { Text("Trip invitations") },
+            text = { Column { pendingInvites.forEach { invite ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(invite.title.ifBlank { "Shared trip" }, fontWeight = FontWeight.SemiBold)
+                        Text("From ${invite.ownerName.ifBlank { invite.ownerEmail }}")
+                    }
+                    TextButton(onClick = {
+                        coroutineScope.launch {
+                            runCatching { syncManager.acceptInvite(invite.id); syncManager.syncAll() }
+                                .onSuccess { pendingInvites = pendingInvites.filterNot { it.id == invite.id }; tripBackupStatus = "Trip invitation accepted" }
+                                .onFailure { tripBackupStatus = it.message ?: "Could not accept invitation" }
+                        }
+                    }) { Text("Accept") }
+                }
+            } } },
+            confirmButton = { TextButton(onClick = { showPendingInvites = false }) { Text("Close") } }
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1868,6 +2032,7 @@ private fun BottomAppNavigation(
 @Composable
 private fun PlanNewTripScreen(
     authSession: AuthSession,
+    cloudTokenStore: TripCloudTokenStore? = null,
     appSkin: AppSkin,
     onAppSkinChange: (AppSkin) -> Unit,
     editingTripId: Long?,
@@ -1926,6 +2091,9 @@ private fun PlanNewTripScreen(
             ownerAccountId = authSession.accountId
         )
     }
+    val cloudBackupRepository = remember(database, authSession.accountId) {
+        TripBackupRepository(context.applicationContext, database, authSession.accountId)
+    }
     val googleApiUsageLimiter = remember(context) {
         GoogleApiUsageLimiter(context.applicationContext)
     }
@@ -1937,6 +2105,12 @@ private fun PlanNewTripScreen(
         )
     }
     val coroutineScope = rememberCoroutineScope()
+    val cloudLinkStore = remember(context) { TripCloudLinkStore(context.applicationContext) }
+    val cloudSyncManager = remember(authSession.accountId, database, cloudTokenStore, cloudLinkStore) {
+        if (cloudTokenStore == null) null else TripCloudSyncManager(
+            authSession.accountId, database, cloudBackupRepository, cloudTokenStore, cloudLinkStore
+        )
+    }
 
     LaunchedEffect(savedTripId, tripRepository) {
         if (savedTripId == null) {
@@ -2142,12 +2316,22 @@ private fun PlanNewTripScreen(
                 } else {
                     tripRepository.updateTrip(existingId, pending.destination, pending.startDate, pending.endDate, pending.items)
                 }
+                if (existingId != null && cloudSyncManager != null && cloudLinkStore.get(authSession.accountId, result.tripId) != null) {
+                        runCatching { cloudSyncManager.syncTripAfterSave(result.tripId) }
+                        .onFailure { syncError ->
+                            saveStatus = if ((syncError as? TripCollaborationApiException)?.statusCode == 409) {
+                                "Saved on this device. Shared edits need conflict resolution."
+                            } else {
+                                "Saved on this device. Sharing sync will retry when online."
+                            }
+                        }
+                }
                 tripRepository.getEditableTrip(result.tripId) ?: error("Saved trip could not be loaded")
             }.onSuccess { saved ->
                 savedTripId = saved.trip.id
                 tripObjects.clear(); tripObjects.addAll(saved.objects)
                 lastSaved = TripEditorSnapshot(pending.destination, pending.startDate, pending.endDate, saved.objects)
-                saveStatus = "Saved on this device"
+                if (saveStatus == null) saveStatus = "Saved on this device"
                 if (existingId == null) editorPage = TripEditorPage.Items
                 afterSave()
             }.onFailure { saveStatus = it.message ?: "Trip could not be saved" }
@@ -3762,13 +3946,13 @@ private fun ObjectThumbnail(
 
 private fun accentForTripObjectType(type: TripObjectType): Color {
     return when (type) {
-        TripObjectType.FAMILY_MEMBER -> Color(0xFF4F7CAC)
-        TripObjectType.HOTEL -> Color(0xFF176B5B)
-        TripObjectType.FOOD_PLACE -> Color(0xFFFF8A3D)
-        TripObjectType.TRANSPORTATION -> Color(0xFF00A6A6)
-        TripObjectType.SHOP -> Color(0xFF6C63FF)
-        TripObjectType.PAID_ATTRACTION -> Color(0xFF8B5CF6)
-        TripObjectType.FREE_ATTRACTION -> Color(0xFF2E9D62)
+        TripObjectType.FAMILY_MEMBER -> Color(0xFF7552B8)
+        TripObjectType.HOTEL -> Color(0xFF2F6CB5)
+        TripObjectType.FOOD_PLACE -> Color(0xFFB95F12)
+        TripObjectType.TRANSPORTATION -> Color(0xFF138578)
+        TripObjectType.SHOP -> Color(0xFFA34778)
+        TripObjectType.PAID_ATTRACTION -> Color(0xFF8B6800)
+        TripObjectType.FREE_ATTRACTION -> Color(0xFF287849)
     }
 }
 
@@ -3786,33 +3970,35 @@ private fun TripPlannerTheme(
     }
     val colorScheme = if (useDarkSkin) {
         androidx.compose.material3.darkColorScheme(
-            primary = Color(0xFF8BD8C5),
-            onPrimary = Color(0xFF00382F),
-            primaryContainer = Color(0xFF23453F),
-            onPrimaryContainer = Color(0xFFB9F0E2),
-            secondaryContainer = Color(0xFF2A3C4D),
-            onSecondaryContainer = Color(0xFFD0E7FF),
-            secondary = Color(0xFFA4C7EB),
-            background = Color(0xFF141719),
-            surface = Color(0xFF1E2225),
-            surfaceVariant = Color(0xFF2A3034),
-            onSurface = Color(0xFFE7EFEB),
-            onSurfaceVariant = Color(0xFFB8C8C1)
+            primary = Color(0xFF79E5C0),
+            onPrimary = Color(0xFF073B32),
+            primaryContainer = Color(0xFF214D46),
+            onPrimaryContainer = Color(0xFFBDF7E2),
+            secondary = Color(0xFFFFD166),
+            secondaryContainer = Color(0xFF4D3C28),
+            onSecondaryContainer = Color(0xFFFFE9B0),
+            tertiary = Color(0xFFFF8A7A),
+            background = Color(0xFF19182B),
+            surface = Color(0xFF24223A),
+            surfaceVariant = Color(0xFF34324F),
+            onSurface = Color(0xFFFFF8E8),
+            onSurfaceVariant = Color(0xFFD0C8E0)
         )
     } else {
         androidx.compose.material3.lightColorScheme(
-            primary = Color(0xFF176B5B),
+            primary = Color(0xFF087F73),
             onPrimary = Color.White,
-            primaryContainer = Color(0xFFD9F0E9),
-            onPrimaryContainer = Color(0xFF164C40),
-            secondaryContainer = Color(0xFFDAE8F6),
-            onSecondaryContainer = Color(0xFF254863),
-            secondary = Color(0xFF426B92),
-            background = Color(0xFFF5F7F8),
+            primaryContainer = Color(0xFFD5F5E9),
+            onPrimaryContainer = Color(0xFF124D43),
+            secondary = Color(0xFFA64E16),
+            secondaryContainer = Color(0xFFFFE8B8),
+            onSecondaryContainer = Color(0xFF593500),
+            tertiary = Color(0xFF5264B8),
+            background = Color(0xFFFFF9ED),
             surface = Color.White,
-            surfaceVariant = Color(0xFFE8EDF0),
-            onSurface = Color(0xFF20272C),
-            onSurfaceVariant = Color(0xFF606A72)
+            surfaceVariant = Color(0xFFF2ECFA),
+            onSurface = Color(0xFF29263A),
+            onSurfaceVariant = Color(0xFF625D70)
         )
     }
     val view = LocalView.current

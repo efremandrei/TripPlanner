@@ -1,0 +1,37 @@
+services:
+  tripplanner-api:
+    build: .
+    image: tripplanner-api:0.1.0
+    container_name: tripplanner-api
+    restart: unless-stopped
+    environment:
+      GOOGLE_WEB_CLIENT_ID: ${GOOGLE_WEB_CLIENT_ID:?configure the Google OAuth web client ID}
+      DATA_DIR: /app/data
+    volumes:
+      - tripplanner_data:/app/data
+    networks:
+      route:
+        aliases:
+          - tripplanner-api
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/tripper/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  tripplanner_data:
+    name: tripplanner_data
+
+networks:
+  route:
+    name: tripplanner_route
+    driver: bridge
+    internal: true

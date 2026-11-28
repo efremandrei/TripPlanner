@@ -25,6 +25,8 @@ fun String.escapedForBuildConfig(): String {
 val mapsApiKey = configuredValue("MAPS_API_KEY")
 val placesApiKey = configuredValue("PLACES_API_KEY")
 val googleWebClientId = configuredValue("GOOGLE_WEB_CLIENT_ID")
+val tripApiBaseUrl = configuredValue("TRIP_API_BASE_URL")
+    .ifBlank { "https://pcapphantom.com/tripper" }
 val allowGoogleRelease = configuredValue("ALLOW_GOOGLE_RELEASE").equals("true", ignoreCase = true)
 val googleDynamicMapsMonthlyLimit = configuredIntValue("GOOGLE_DYNAMIC_MAPS_MONTHLY_LIMIT", 10_000)
 val googlePlacesAutocompleteMonthlyLimit = configuredIntValue("GOOGLE_PLACES_AUTOCOMPLETE_MONTHLY_LIMIT", 10_000)
@@ -62,14 +64,15 @@ android {
         applicationId = "com.tripplanner.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.2.2"
+        versionCode = 7
+        versionName = "0.2.3"
         ndk { abiFilters += "arm64-v8a" }
 
         manifestPlaceholders["MAPS_API_KEY"] = mapsApiKey
         buildConfigField("String", "MAPS_API_KEY", "\"${mapsApiKey.escapedForBuildConfig()}\"")
         buildConfigField("String", "PLACES_API_KEY", "\"${placesApiKey.escapedForBuildConfig()}\"")
         buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"${googleWebClientId.escapedForBuildConfig()}\"")
+        buildConfigField("String", "TRIP_API_BASE_URL", "\"${tripApiBaseUrl.escapedForBuildConfig()}\"")
         buildConfigField("int", "GOOGLE_DYNAMIC_MAPS_MONTHLY_LIMIT", googleDynamicMapsMonthlyLimit.toString())
         buildConfigField("int", "GOOGLE_PLACES_AUTOCOMPLETE_MONTHLY_LIMIT", googlePlacesAutocompleteMonthlyLimit.toString())
         buildConfigField("int", "GOOGLE_PLACES_DETAILS_MONTHLY_LIMIT", googlePlacesDetailsMonthlyLimit.toString())

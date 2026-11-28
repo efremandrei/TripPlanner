@@ -1,5 +1,5 @@
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item><shape><solid android:color="#F5F7F8" /></shape></item>
+    <item><shape><solid android:color="#FFF9ED" /></shape></item>
     <item android:width="288dp" android:height="288dp" android:gravity="center"
         android:drawable="@drawable/ic_launcher_foreground" />
     <item android:width="200dp" android:height="80dp"

@@ -53,13 +53,13 @@ internal fun TripObjectType.icon(): ImageVector = when (this) {
 }
 
 internal fun TripObjectType.tint(): Color = when (this) {
-    TripObjectType.FAMILY_MEMBER -> Color(0xFF8B6BC1)
-    TripObjectType.HOTEL -> Color(0xFF4189CF)
-    TripObjectType.FOOD_PLACE -> Color(0xFFD98238)
-    TripObjectType.TRANSPORTATION -> Color(0xFF3CA797)
-    TripObjectType.SHOP -> Color(0xFFB86D96)
-    TripObjectType.PAID_ATTRACTION -> Color(0xFFC8A136)
-    TripObjectType.FREE_ATTRACTION -> Color(0xFF64A773)
+    TripObjectType.FAMILY_MEMBER -> Color(0xFF7552B8)
+    TripObjectType.HOTEL -> Color(0xFF2F6CB5)
+    TripObjectType.FOOD_PLACE -> Color(0xFFB95F12)
+    TripObjectType.TRANSPORTATION -> Color(0xFF138578)
+    TripObjectType.SHOP -> Color(0xFFA34778)
+    TripObjectType.PAID_ATTRACTION -> Color(0xFF8B6800)
+    TripObjectType.FREE_ATTRACTION -> Color(0xFF287849)
 }
 
 @Composable
@@ -147,7 +147,12 @@ private fun HubAction(title: String, subtitle: String, icon: ImageVector, onClic
 }
 
 @Composable
-internal fun TripEntry(trip: TripEntity, onClick: () -> Unit, actions: @Composable RowScope.() -> Unit = {}) {
+internal fun TripEntry(
+    trip: TripEntity,
+    onClick: () -> Unit,
+    isShared: Boolean = false,
+    actions: @Composable RowScope.() -> Unit = {}
+) {
     Card(onClick = onClick, shape = RoundedCornerShape(8.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth()) {
@@ -157,7 +162,7 @@ internal fun TripEntry(trip: TripEntity, onClick: () -> Unit, actions: @Composab
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(trip.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(readableDates(trip.startDate, trip.endDate), style = MaterialTheme.typography.bodySmall,
+                Text((if (isShared) "Shared trip  •  " else "") + readableDates(trip.startDate, trip.endDate), style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             actions()
@@ -173,7 +178,8 @@ internal fun readableDates(start: String, end: String): String {
 @Composable
 internal fun TripBrowser(trips: List<TripEntity>, archived: List<TripEntity>, header: @Composable () -> Unit,
     status: String?, onNew: () -> Unit, onImport: () -> Unit, onEdit: (Long) -> Unit,
-    onExport: (Long) -> Unit, onArchive: (TripEntity) -> Unit) {
+    onExport: (Long) -> Unit, onArchive: (TripEntity) -> Unit,
+    sharedTripIds: Set<Long> = emptySet(), onShare: (Long) -> Unit = {}) {
     var showArchive by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     val source = if (showArchive) archived else trips
@@ -195,13 +201,17 @@ internal fun TripBrowser(trips: List<TripEntity>, archived: List<TripEntity>, he
             if (visible.isEmpty()) item { EmptyState(if (query.isBlank()) "No trips here yet" else "No matching trips",
                 if (showArchive) "Archived trips will appear here." else "Create a trip or import a saved plan.") }
             items(visible, key = { it.id }) { trip ->
-                TripEntry(trip, { onEdit(trip.id) }) {
+                TripEntry(trip, { onEdit(trip.id) }, isShared = trip.id in sharedTripIds) {
                     var menu by remember { mutableStateOf(false) }
                     Box {
                         ActionIcon("More actions for " + trip.title, Icons.Outlined.MoreVert) { menu = true }
                         DropdownMenu(menu, { menu = false }) {
                             DropdownMenuItem(text = { Text("Export trip") }, leadingIcon = { Icon(Icons.Outlined.FileUpload, null) },
                                 onClick = { menu = false; onExport(trip.id) })
+                            if (!showArchive) {
+                                DropdownMenuItem(text = { Text("Share & invite") }, leadingIcon = { Icon(Icons.Outlined.GroupAdd, null) },
+                                    onClick = { menu = false; onShare(trip.id) })
+                            }
                             DropdownMenuItem(text = { Text(if (showArchive) "Restore trip" else "Archive trip") },
                                 leadingIcon = { Icon(if (showArchive) Icons.Outlined.Unarchive else Icons.Outlined.Archive, null) },
                                 onClick = { menu = false; onArchive(trip) })
