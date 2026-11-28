@@ -15,6 +15,9 @@ interface TripDao {
     @Query("SELECT * FROM trips WHERE is_archived = 0 ORDER BY updated_at_millis DESC")
     fun observeActiveTrips(): Flow<List<TripEntity>>
 
+    @Query("SELECT * FROM trips WHERE is_archived = 0 AND (owner_account_id IS NULL OR owner_account_id = :ownerAccountId)")
+    suspend fun getActiveTripsForWidget(ownerAccountId: String): List<TripEntity>
+
     @Query(
         """
         SELECT * FROM trips

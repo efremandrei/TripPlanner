@@ -17,7 +17,7 @@
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:navigationBarColor">#19182B</item>
         <item name="android:statusBarColor">#19182B</item>
-        <item name="windowSplashScreenBackground">@color/splash_background</item>
+        <item name="windowSplashScreenBackground">#19182B</item>
         <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
         <item name="postSplashScreenTheme">@style/Theme.TripPlanner</item>
     </style>

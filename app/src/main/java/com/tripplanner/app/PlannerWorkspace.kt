@@ -3,6 +3,13 @@ package com.tripplanner.app
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -116,18 +123,37 @@ internal fun PlannerHub(
                 }
             }
         }) { padding ->
-        when (tab) {
+        AnimatedContent(
+            targetState = tab,
+            transitionSpec = {
+                (fadeIn(tween(180)) + slideInHorizontally(tween(180)) { it / 24 }) togetherWith
+                    (fadeOut(tween(130)) + slideOutHorizontally(tween(130)) { -it / 32 })
+            },
+            label = "planner-tab-transition"
+        ) { selectedTab ->
+        when (selectedTab) {
             HubTab.Home -> LazyColumn(Modifier.fillMaxSize().padding(padding),
                 contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 item { SectionHeading("My trips", trips.size.toString() + " saved trips") }
                 item { HubAction("Plan a trip", "New or existing trip", Icons.Outlined.EditCalendar, onPlan) }
                 item { HorizontalDivider() }
                 item { HubAction("Use a trip", "Itinerary, bookings & map", Icons.Outlined.Explore, onTravel) }
+                item { SectionHeading("Your trips", if (trips.isEmpty()) "Ready when you are" else "Open a trip or edit its plan") }
+                if (trips.isEmpty()) {
+                    item { EmptyState("Your next trip starts here", "Create a trip to keep its itinerary, bookings, and places together.") }
+                } else {
+                    items(trips, key = { "home-trip-${it.id}" }) { trip ->
+                        TripEntry(trip, { onOpenTrip(trip.id) }) {
+                            ActionIcon("Edit ${trip.title}", Icons.Outlined.Edit) { onEditTrip(trip.id) }
+                        }
+                    }
+                }
             }
             HubTab.Library -> Box(Modifier.fillMaxSize().padding(padding)) { library() }
             HubTab.Account -> Column(Modifier.fillMaxSize().padding(padding)
                 .verticalScroll(rememberScrollState()).padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp), content = account)
+        }
         }
     }
 }
@@ -565,7 +591,11 @@ internal fun ReadOnlyItem(item: TripObjectDraft, related: List<TripObjectDraft>,
             Text(item.name, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         }
         Row {
-            GoogleMapsIntents.openMapIntent(listOf(item))?.let { intent -> ActionIcon("Open in Google Maps", Icons.Outlined.Map) { open(intent) } }
+            ActionIcon("Open in Google Maps", Icons.Outlined.Map) {
+                val intent = GoogleMapsIntents.openMapIntent(listOf(item))
+                if (intent == null) actionError = "Add a Google Maps link, address, or coordinates first."
+                else open(intent)
+            }
             item.attributes[TripObjectAttribute.PHONE_NUMBER]?.let { number ->
                 ActionIcon("Call", Icons.Outlined.Phone) { open(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", number, null))) }
             }

@@ -37,17 +37,19 @@ fun TripMapView(
     tripObjects: List<TripObjectDraft>,
     modifier: Modifier = Modifier,
     isGoogleApiAllowed: Boolean = true,
-    googleApiBlockedReason: String = "Link a Google account to render the live map."
+    googleApiBlockedReason: String = "Link a Google account to render the live map.",
+    quotaSessionKey: String = "default-map-session"
 ) {
     val context = LocalContext.current
-    val mapItems = remember(tripObjects) { tripObjects.toMapItems() }
+    val tripObjectsSnapshot = tripObjects.toList()
+    val mapItems = remember(tripObjectsSnapshot) { tripObjectsSnapshot.toMapItems() }
     val usageLimiter = remember(context) { GoogleApiUsageLimiter(context.applicationContext) }
     val canAttemptLiveMap = BuildConfig.MAPS_API_KEY.isNotBlank() &&
         context.isOnline() &&
         isGoogleApiAllowed
-    val usageDecision = remember(mapItems, canAttemptLiveMap) {
+    val usageDecision = remember(quotaSessionKey, canAttemptLiveMap) {
         if (canAttemptLiveMap) {
-            usageLimiter.tryConsume(GoogleApiSku.DYNAMIC_MAPS)
+            usageLimiter.tryConsumeOnce(GoogleApiSku.DYNAMIC_MAPS, quotaSessionKey)
         } else {
             null
         }

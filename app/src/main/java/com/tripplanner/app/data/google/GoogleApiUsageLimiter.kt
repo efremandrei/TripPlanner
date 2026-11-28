@@ -56,6 +56,17 @@ class GoogleApiUsageLimiter(context: Context) {
     }
 
     @Synchronized
+    fun tryConsumeOnce(sku: GoogleApiSku, sessionKey: String): GoogleApiUsageDecision {
+        require(sessionKey.isNotBlank()) { "Session key must not be blank" }
+        val month = YearMonth.now(ZoneId.systemDefault())
+        val key = "${month}_${sku.key}_session_$sessionKey"
+        if (preferences.getBoolean(key, false)) return status(sku).copy(allowed = true)
+        val decision = tryConsume(sku)
+        if (decision.allowed) preferences.edit().putBoolean(key, true).apply()
+        return decision
+    }
+
+    @Synchronized
     fun status(sku: GoogleApiSku): GoogleApiUsageDecision {
         val limit = sku.monthlyLimit()
         val used = preferences.getInt(usageKey(sku), 0)

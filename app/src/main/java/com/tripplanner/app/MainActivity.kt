@@ -12,6 +12,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -68,8 +75,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -148,12 +157,14 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var startupReady = false
+    private var widgetRequest by mutableStateOf<WidgetLaunchRequest?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val savedSkin = getSharedPreferences("trip_planner_ui", 0).getString("skin", "Dark")
@@ -166,17 +177,48 @@ class MainActivity : ComponentActivity() {
         splash.setKeepOnScreenCondition { !startupReady }
         splash.setOnExitAnimationListener { provider ->
             if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
-                provider.view.animate().alpha(0f).setDuration(160L)
+                    provider.view.animate().alpha(0f).scaleX(.96f).scaleY(.96f).setDuration(220L)
                     .withEndAction { provider.remove() }.start()
             } else {
                 provider.remove()
             }
         }
         AppUpdateChecker.checkDaily(this)
+        widgetRequest = intent.toWidgetLaunchRequest()
         setContent {
-            TripPlannerApp(onStartupReady = { startupReady = true })
+            val initialScreen = when (widgetRequest?.destination) {
+                TripPlannerWidgetProvider.DESTINATION_PLAN -> Screen.PlanNewTrip
+                TripPlannerWidgetProvider.DESTINATION_TRIPS -> Screen.TripManagement
+                TripPlannerWidgetProvider.DESTINATION_TRIP -> Screen.UseExistingTrip
+                else -> Screen.MainMenu
+            }
+            TripPlannerApp(initialScreen = initialScreen, initialTripId = widgetRequest?.tripId,
+                widgetRequest = widgetRequest, onWidgetRequestHandled = { widgetRequest = null },
+                onStartupReady = { startupReady = true })
         }
     }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        widgetRequest = intent.toWidgetLaunchRequest()?.copy(requiresConfirmation = true)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        TripPlannerWidgetProvider.refresh(this)
+    }
+}
+
+private data class WidgetLaunchRequest(
+    val destination: String,
+    val tripId: Long?,
+    val requiresConfirmation: Boolean = false
+)
+
+private fun android.content.Intent?.toWidgetLaunchRequest(): WidgetLaunchRequest? {
+    val destination = this?.getStringExtra(TripPlannerWidgetProvider.EXTRA_DESTINATION) ?: return null
+    return WidgetLaunchRequest(destination, getLongExtra(TripPlannerWidgetProvider.EXTRA_TRIP_ID, -1L).takeIf { it > 0 })
 }
 
 private enum class Screen {
@@ -325,8 +367,14 @@ private fun generateSecureRandomNonce(byteLength: Int = 32): String {
 }
 
 @Composable
-private fun TripPlannerApp(onStartupReady: () -> Unit = {}) {
-    var screen by rememberSaveable { mutableStateOf(Screen.MainMenu) }
+private fun TripPlannerApp(
+    initialScreen: Screen = Screen.MainMenu,
+    initialTripId: Long? = null,
+    widgetRequest: WidgetLaunchRequest? = null,
+    onWidgetRequestHandled: () -> Unit = {},
+    onStartupReady: () -> Unit = {}
+) {
+    var screen by rememberSaveable { mutableStateOf(initialScreen) }
     val context = LocalContext.current
     val preferences = remember { context.getSharedPreferences("trip_planner_ui", 0) }
     var appSkin by rememberSaveable {
@@ -343,9 +391,12 @@ private fun TripPlannerApp(onStartupReady: () -> Unit = {}) {
             context.getSystemService(android.app.UiModeManager::class.java).setApplicationNightMode(mode)
         }
     }
-    var usingTripId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var usingTripId by rememberSaveable { mutableStateOf(initialTripId) }
     var editingTripId by rememberSaveable { mutableStateOf<Long?>(null) }
     var showExitConfirmation by rememberSaveable { mutableStateOf(false) }
+    var pendingWidgetRequest by remember { mutableStateOf<WidgetLaunchRequest?>(null) }
+    var hasUnsavedEditorChanges by remember { mutableStateOf(false) }
+    var planSessionNonce by rememberSaveable { mutableIntStateOf(0) }
     var showAbout by rememberSaveable { mutableStateOf(false) }
     val activity = context as? Activity
     val authRepository = remember(context) { AuthRepository(context.applicationContext) }
@@ -360,6 +411,36 @@ private fun TripPlannerApp(onStartupReady: () -> Unit = {}) {
         )
     }
     var authSession by remember { mutableStateOf(authRepository.currentSession()) }
+
+    fun openWidgetDestination(request: WidgetLaunchRequest) {
+        when (request.destination) {
+            TripPlannerWidgetProvider.DESTINATION_PLAN -> {
+                editingTripId = null
+                planSessionNonce++
+                screen = Screen.PlanNewTrip
+            }
+            TripPlannerWidgetProvider.DESTINATION_TRIPS -> { screen = Screen.TripManagement }
+            TripPlannerWidgetProvider.DESTINATION_TRIP -> {
+                usingTripId = request.tripId
+                screen = Screen.UseExistingTrip
+            }
+        }
+        pendingWidgetRequest = null
+        hasUnsavedEditorChanges = false
+        onWidgetRequestHandled()
+    }
+
+    LaunchedEffect(widgetRequest, screen, hasUnsavedEditorChanges) {
+        widgetRequest?.let { request ->
+            if (request.requiresConfirmation && screen == Screen.PlanNewTrip && hasUnsavedEditorChanges) {
+                pendingWidgetRequest = request
+            } else {
+                openWidgetDestination(request)
+            }
+        }
+    }
+
+    LaunchedEffect(authSession?.accountId) { TripPlannerWidgetProvider.refresh(context) }
 
     LaunchedEffect(database, authSession?.accountId) {
         try {
@@ -414,7 +495,16 @@ private fun TripPlannerApp(onStartupReady: () -> Unit = {}) {
             color = MaterialTheme.colorScheme.background
         ) {
             val session = authSession
-            if (session == null) {
+            val destination = if (session == null) "auth" else screen.name
+            AnimatedContent(
+                targetState = destination,
+                transitionSpec = {
+                    (fadeIn(tween(220)) + slideInHorizontally(tween(220)) { it / 18 }) togetherWith
+                        (fadeOut(tween(160)) + slideOutHorizontally(tween(160)) { -it / 28 })
+                },
+                label = "planner-screen-transition"
+            ) { currentDestination ->
+            if (currentDestination == "auth" || session == null) {
                 AuthScreen(
                     appSkin = appSkin,
                     onAppSkinChange = { appSkin = it },
@@ -437,7 +527,7 @@ private fun TripPlannerApp(onStartupReady: () -> Unit = {}) {
                     }
                 )
             } else {
-                when (screen) {
+                when (Screen.valueOf(currentDestination)) {
                     Screen.MainMenu -> MainMenuScreen(
                         authSession = session,
                         appSkin = appSkin,
@@ -506,15 +596,19 @@ private fun TripPlannerApp(onStartupReady: () -> Unit = {}) {
                         onBack = { screen = Screen.MainMenu }
                     )
 
-                    Screen.PlanNewTrip -> PlanNewTripScreen(
-                        authSession = session,
-                        cloudTokenStore = cloudTokenStore,
-                        appSkin = appSkin,
-                        onAppSkinChange = { appSkin = it },
-                        editingTripId = editingTripId,
-                        onBack = { returnToMainPage() }
-                    )
+                    Screen.PlanNewTrip -> key(editingTripId, planSessionNonce) {
+                        PlanNewTripScreen(
+                            authSession = session,
+                            cloudTokenStore = cloudTokenStore,
+                            appSkin = appSkin,
+                            onAppSkinChange = { appSkin = it },
+                            editingTripId = editingTripId,
+                            onUnsavedChanges = { hasUnsavedEditorChanges = it },
+                            onBack = { returnToMainPage() }
+                        )
+                    }
                 }
+            }
             }
             if (showExitConfirmation) {
                 AlertDialog(
@@ -535,6 +629,19 @@ private fun TripPlannerApp(onStartupReady: () -> Unit = {}) {
                         TextButton(onClick = { showExitConfirmation = false }) {
                             Text("Stay")
                         }
+                    }
+                )
+            }
+            pendingWidgetRequest?.let { request ->
+                AlertDialog(
+                    onDismissRequest = { pendingWidgetRequest = null; onWidgetRequestHandled() },
+                    title = { Text("Leave trip editor?") },
+                    text = { Text("Any unsaved trip or item edits will be lost if you open this widget destination.") },
+                    confirmButton = {
+                        TextButton(onClick = { openWidgetDestination(request) }) { Text("Leave editor") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingWidgetRequest = null; onWidgetRequestHandled() }) { Text("Keep editing") }
                     }
                 )
             }
@@ -600,6 +707,7 @@ private fun MainMenuScreen(
                 }.getOrElse { error ->
                     error.message ?: "Whole database could not be imported"
                 }
+                TripPlannerWidgetProvider.refresh(context)
             }
         }
     }
@@ -639,6 +747,7 @@ private fun MainMenuScreen(
                         }.getOrElse { error ->
                             error.message ?: "Mock database could not be populated"
                         }
+                        TripPlannerWidgetProvider.refresh(context)
                     }
                 },
                 onClearMockedData = {
@@ -649,6 +758,7 @@ private fun MainMenuScreen(
                         }.getOrElse { error ->
                             error.message ?: "Mocked data could not be cleared"
                         }
+                        TripPlannerWidgetProvider.refresh(context)
                     }
                 },
                 onExportWholeDb = {
@@ -1067,7 +1177,9 @@ private fun TripManagementScreen(
             coroutineScope.launch {
                 tripBackupStatus = "Importing selected trip export"
                 tripBackupStatus = runCatching {
-                    backupRepository.importTripExportFromUri(uri).message
+                    backupRepository.importTripExportFromUri(uri).message.also {
+                        TripPlannerWidgetProvider.refresh(context)
+                    }
                 }.getOrElse { error ->
                     error.message ?: "Trip export could not be imported"
                 }
@@ -1124,6 +1236,7 @@ private fun TripManagementScreen(
                 runCatching {
                     if (trip.isArchived) database.tripDao().restoreTrip(trip.id, System.currentTimeMillis())
                     else database.tripDao().archiveTrip(trip.id, System.currentTimeMillis())
+                    TripPlannerWidgetProvider.refresh(context)
                 }.onFailure { tripBackupStatus = it.message }
             }
         })
@@ -1219,7 +1332,8 @@ private fun UseExistingTripScreen(
     val database = (context.applicationContext as TripPlannerApplication).database
     val repository = remember(database, authSession.accountId) { TripRepository(database, authSession.accountId) }
     val trips by database.tripDao().observeActiveTripsForAccount(authSession.accountId).collectAsState(emptyList())
-    var selectedTripId by rememberSaveable { mutableStateOf(initialTripId) }
+    var selectedTripId by rememberSaveable(initialTripId) { mutableStateOf(initialTripId) }
+    val mapQuotaSessionKey = rememberSaveable(selectedTripId) { mutableStateOf("trip-${selectedTripId}-${UUID.randomUUID()}") }.value
     var selectedItemId by rememberSaveable { mutableStateOf<Long?>(null) }
     var tab by rememberSaveable { mutableStateOf("Itinerary") }
     var query by rememberSaveable { mutableStateOf("") }
@@ -1228,6 +1342,7 @@ private fun UseExistingTripScreen(
     val tripItems = remember { mutableStateListOf<TripObjectDraft>() }
     val trip = trips.firstOrNull { it.id == selectedTripId }
     val detail = tripItems.firstOrNull { it.id == selectedItemId }
+    LaunchedEffect(initialTripId) { selectedItemId = null }
     fun back() {
         if (selectedItemId != null) selectedItemId = null
         else if (selectedTripId != null) selectedTripId = null
@@ -1279,11 +1394,13 @@ private fun UseExistingTripScreen(
                     "Itinerary" -> DayAgenda(tripItems, trip.startDate, trip.endDate) { selectedItemId = it.id }
                     "Map" -> {
                         TripMapView(tripItems, isGoogleApiAllowed = authSession.hasLinkedGoogleAccount,
+                            quotaSessionKey = mapQuotaSessionKey,
                             googleApiBlockedReason = "Link Google in Account to load the online map.")
                         PrivateMapPresetPanel(tripItems, true, onOpenGoogleMaps = {
-                            GoogleMapsIntents.openMapIntent(tripItems)?.let { intent ->
-                                runCatching { context.startActivity(intent) }.onFailure { error = "Google Maps is unavailable" }
-                            }
+                            val mapIntent = GoogleMapsIntents.openMapIntent(tripItems)
+                            if (mapIntent == null) error = "Add a Google Maps link, address, or coordinates to a trip item first."
+                            else runCatching { context.startActivity(mapIntent) }
+                                .onFailure { error = "No app can open this map link." }
                         })
                     }
                     "Bookings" -> {
@@ -2036,9 +2153,13 @@ private fun PlanNewTripScreen(
     appSkin: AppSkin,
     onAppSkinChange: (AppSkin) -> Unit,
     editingTripId: Long?,
+    onUnsavedChanges: (Boolean) -> Unit,
     onBack: () -> Unit
 ) {
     var savedTripId by rememberSaveable(editingTripId) { mutableStateOf(editingTripId) }
+    val mapQuotaSessionKey = rememberSaveable(editingTripId) {
+        mutableStateOf(editingTripId?.let { "trip-editor-$it" } ?: "trip-editor-${UUID.randomUUID()}")
+    }.value
     var isSaving by remember { mutableStateOf(false) }
     var showDiscardConfirmation by remember { mutableStateOf(false) }
     var showItemDiscardConfirmation by remember { mutableStateOf(false) }
@@ -2301,6 +2422,9 @@ private fun PlanNewTripScreen(
     val snapshot = TripEditorSnapshot(destination, startDate, endDate, tripObjects.toList())
     val hasChanges = lastSaved?.let { snapshot != it }
         ?: (destination.isNotBlank() || startDate.isNotBlank() || endDate.isNotBlank() || tripObjects.isNotEmpty())
+    LaunchedEffect(hasChanges, editorPage) {
+        onUnsavedChanges(hasChanges || editorPage == TripEditorPage.ItemEditor)
+    }
 
     fun saveTrip(items: List<TripObjectDraft> = tripObjects.toList(), afterSave: () -> Unit = {}) {
         if (isSaving) return
@@ -2332,6 +2456,7 @@ private fun PlanNewTripScreen(
                 tripObjects.clear(); tripObjects.addAll(saved.objects)
                 lastSaved = TripEditorSnapshot(pending.destination, pending.startDate, pending.endDate, saved.objects)
                 if (saveStatus == null) saveStatus = "Saved on this device"
+                TripPlannerWidgetProvider.refresh(context)
                 if (existingId == null) editorPage = TripEditorPage.Items
                 afterSave()
             }.onFailure { saveStatus = it.message ?: "Trip could not be saved" }
@@ -2718,6 +2843,7 @@ private fun PlanNewTripScreen(
                 TripMapView(
                     tripObjects = tripObjects,
                     isGoogleApiAllowed = authSession.hasLinkedGoogleAccount,
+                    quotaSessionKey = mapQuotaSessionKey,
                     googleApiBlockedReason = "Link Google in Account to load the online map. Saved places remain available offline."
                 )
                 PrivateMapPresetPanel(
@@ -2726,12 +2852,12 @@ private fun PlanNewTripScreen(
                     onOpenGoogleMaps = {
                         val mapIntent = GoogleMapsIntents.openMapIntent(tripObjects)
                         if (mapIntent == null) {
-                            saveStatus = "Add coordinates before opening Google Maps"
+                            saveStatus = "Add a Google Maps link, address, or coordinates before opening the map"
                         } else {
                             try {
                                 context.startActivity(mapIntent)
                             } catch (_: ActivityNotFoundException) {
-                                saveStatus = "Google Maps app is not available"
+                                saveStatus = "No app can open this map link"
                             }
                         }
                     }
@@ -3280,6 +3406,7 @@ private fun PrivateMapPresetPanel(
     modifier: Modifier = Modifier
 ) {
     val mappedItemCount = tripObjects.count { it.hasMapPresetPoint() }
+    val hasGoogleMapLocation = GoogleMapsIntents.hasMapLocation(tripObjects)
     val status = when {
         mappedItemCount == 0 -> "No map items"
         isSavedTrip -> "$mappedItemCount stored"
@@ -3318,7 +3445,7 @@ private fun PrivateMapPresetPanel(
         )
         BookingSummaryRow(
             label = "Google Maps",
-            value = if (mappedItemCount == 0) "Not ready" else "Open online",
+            value = if (hasGoogleMapLocation) "Open online" else "Not ready",
             accent = Color(0xFF4F7CAC)
         )
         OutlinedButton(
@@ -4065,6 +4192,7 @@ private fun PlanNewTripPreview() {
             appSkin = AppSkin.System,
             onAppSkinChange = {},
             editingTripId = null,
+            onUnsavedChanges = {},
             onBack = {}
         )
     }

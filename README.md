@@ -1,6 +1,6 @@
 # Trip Planner
 
-Trip Planner is a local-first Android app for planning trips with typed trip objects, offline storage, optional Google Maps display, Google Places detail fetching, light/dark skins, and a custom launcher icon.
+Trip Planner is a local-first Android app for planning trips with typed trip objects, offline storage, optional Google Maps display, Google Places detail fetching, light/dark skins, a custom launcher icon, an Android home-screen widget, and animated screen transitions.
 
 ## Build
 
