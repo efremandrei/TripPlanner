@@ -48,6 +48,9 @@ button { cursor: pointer; }
 .hero-art { display: flex; gap: 12px; margin-top: 28px; }
 .bubble { display: grid; place-items: center; width: 46px; height: 46px; border-radius: 16px; background: #fff2; font-size: 1.35rem; }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 23px; padding: 22px; box-shadow: var(--shadow); }
+.account-link-card { display: grid; gap: 8px; margin: 18px 0; }
+.account-link-card h2, .account-link-card p { margin: 0; }
+.account-link-card.connected { border-color: #b5dfd1; background: #f4fbf8; }
 .login-card { padding: 30px; }
 .login-card h2 { margin: 4px 0 8px; font-size: 1.55rem; }
 .login-card p { color: var(--muted); line-height: 1.55; }

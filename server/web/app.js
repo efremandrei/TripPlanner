@@ -19,6 +19,7 @@
     createForm: false,
     editItemId: null,
     error: "",
+    googleLinkStatus: "",
     saving: false
   };
 
@@ -124,7 +125,7 @@
           <section class="card login-card">
             <div class="eyebrow">Your trip space</div>
             <h2>${state.authMode === "register" ? "Create your account" : "Sign in to continue"}</h2>
-            <p>${state.authMode === "register" ? "Create a Trip Planner account with an account name and password, just like in the app." : "Use your Trip Planner account name and password, or continue with a verified Google account."}</p>
+            <p>${state.authMode === "register" ? "Create a local Tripper account with an account name and password. Afterward, link the same Google account you use in the phone app." : "Use your Tripper account name and password, or continue with a verified Google account."}</p>
             <div class="tabs auth-tabs">
               <button class="tab ${state.authMode === "login" ? "active" : ""}" type="button" data-auth-mode="login">Log in</button>
               <button class="tab ${state.authMode === "register" ? "active" : ""}" type="button" data-auth-mode="register">Create account</button>
@@ -174,6 +175,26 @@
       await finishSignIn(session);
     } catch (error) {
       state.error = error.message;
+      paint();
+    }
+  }
+
+  async function handleGoogleLinkCredential(response) {
+    state.googleLinkStatus = "Verifying and linking your Google account…";
+    paint();
+    try {
+      const session = await api("/accounts/link-google", {
+        method: "POST",
+        body: JSON.stringify({ id_token: response.credential })
+      });
+      state.session = session;
+      state.googleLinkStatus = "";
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+      await loadPrivateData();
+      toast("Google account linked to this Tripper account");
+      paint();
+    } catch (error) {
+      state.googleLinkStatus = error.message;
       paint();
     }
   }
@@ -268,6 +289,31 @@
     </header>`;
   }
 
+  function paintGoogleLinkPanel() {
+    if (state.session?.googleLinked) {
+      return `<section class="card account-link-card connected"><div class="eyebrow">Phone app connection</div><strong>Google account linked</strong><p>Trip Planner on your phone and this Tripper account use the same Google identity.</p><span class="item-meta">${escapeHtml(state.session.email || "")}</span></section>`;
+    }
+    return `<section class="card account-link-card"><div class="eyebrow">Connect your phone app</div><h2>Link your Google account</h2><p>Use the same Google account you linked in Trip Planner on your phone. Your phone and Tripper will then use one trip account.</p>
+      <div id="google-link-button" class="gsi-wrap"></div>
+      <div id="google-link-status" class="status" role="status">${escapeHtml(state.googleLinkStatus || (state.config?.googleClientId ? "" : "Google linking is not configured on this server."))}</div>
+    </section>`;
+  }
+
+  function renderGoogleLinkButton() {
+    const button = document.getElementById("google-link-button");
+    if (!button || !state.config?.googleClientId || !window.google?.accounts?.id) return;
+    window.google.accounts.id.initialize({
+      client_id: state.config.googleClientId,
+      callback: handleGoogleLinkCredential,
+      auto_select: false,
+      cancel_on_tap_outside: true
+    });
+    window.google.accounts.id.renderButton(button, {
+      type: "standard", theme: "outline", size: "large", shape: "pill",
+      text: "continue_with", width: 290, logo_alignment: "left"
+    });
+  }
+
   function paintTripList() {
     const colors = ["#087f73", "#ff8a3d", "#6c63ff", "#e36d3c", "#4f7cac"];
     const tripCards = state.trips.map((trip, index) => {
@@ -285,6 +331,7 @@
       <button class="btn orange" data-action="accept-invite" data-id="${escapeHtml(invite.id)}">Join trip</button>
     </article>`).join("");
     return `${paintHeader()}
+      ${paintGoogleLinkPanel()}
       <div class="toolbar"><h1>Your adventures</h1><div class="tabs">
         <button class="tab ${state.view === "trips" ? "active" : ""}" data-action="view-trips">My trips (${state.trips.length})</button>
         <button class="tab ${state.view === "invites" ? "active" : ""}" data-action="view-invites">Invitations (${state.invites.length})</button>
@@ -429,6 +476,13 @@
     const trip = state.trips.find(item => item.id === state.selectedId);
     root.innerHTML = `<div class="shell">${trip ? paintTripDetail(trip) : paintTripList()}</div>`;
     bindEvents();
+    if (!trip && !state.session.googleLinked && state.config?.googleClientId) {
+      loadGoogleScript().then(renderGoogleLinkButton).catch(error => {
+        state.googleLinkStatus = error.message;
+        const status = document.getElementById("google-link-status");
+        if (status) status.textContent = error.message;
+      });
+    }
   }
 
   function bindEvents() {
@@ -696,7 +750,11 @@
     try { state.config = await fetch("/tripper/config", { cache: "no-store" }).then(response => response.json()); }
     catch { state.config = { googleClientId: "" }; }
     if (state.session?.token) {
-      try { await loadPrivateData(); }
+      try {
+        state.session = { ...state.session, ...await api("/session") };
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify(state.session));
+        await loadPrivateData();
+      }
       catch (error) { state.error = error.message; }
       openRequestedTrip();
     }

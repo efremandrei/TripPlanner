@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
 
 
-APP_VERSION = "0.1.7"
+APP_VERSION = "0.1.8"
 BASE_PATH = "/tripper"
 API_PATH = f"{BASE_PATH}/api/v1"
 WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
@@ -124,7 +124,8 @@ def initialize_database():
                 created_at INTEGER NOT NULL,
                 account_name TEXT,
                 password_salt TEXT,
-                password_hash TEXT
+                password_hash TEXT,
+                google_sub TEXT
             );
             CREATE TABLE IF NOT EXISTS sessions (
                 token_hash TEXT PRIMARY KEY,
@@ -166,6 +167,7 @@ def initialize_database():
             ("account_name", "TEXT"),
             ("password_salt", "TEXT"),
             ("password_hash", "TEXT"),
+            ("google_sub", "TEXT"),
         ):
             if column not in user_columns:
                 db.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
@@ -173,6 +175,8 @@ def initialize_database():
         if "invited_uid" not in invite_columns:
             db.execute("ALTER TABLE trip_invites ADD COLUMN invited_uid TEXT REFERENCES users(uid) ON DELETE CASCADE")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_account_name_idx ON users(account_name COLLATE NOCASE) WHERE account_name IS NOT NULL")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_idx ON users(google_sub) WHERE google_sub IS NOT NULL")
+        db.execute("UPDATE users SET google_sub = uid WHERE account_name IS NULL AND google_sub IS NULL AND uid NOT LIKE 'local:%'")
         db.execute("CREATE INDEX IF NOT EXISTS trip_invites_uid_idx ON trip_invites(invited_uid, status)")
 
 
@@ -216,13 +220,13 @@ def require_user(authorization: Annotated[str | None, Header()] = None):
     now = int(time.time())
     with database() as db:
         row = db.execute(
-            """SELECT users.uid, users.email, users.display_name
+            """SELECT users.uid, users.email, users.display_name, users.account_name, users.google_sub
                FROM sessions JOIN users USING(uid)
                WHERE sessions.token_hash = ? AND sessions.expires_at > ?""",
             (token_hash(token), now),
         ).fetchone()
     if row is None:
-        raise HTTPException(status_code=401, detail="Sharing session expired; link Google again")
+        raise HTTPException(status_code=401, detail="Your Tripper session expired. Sign in again to continue.")
     return dict(row)
 
 
@@ -254,13 +258,15 @@ def issue_session(db: sqlite3.Connection, uid: str, now: int):
         "INSERT INTO sessions(token_hash, uid, expires_at, created_at) VALUES(?, ?, ?, ?)",
         (token_hash(token), uid, now + SESSION_TTL_SECONDS, now),
     )
-    user = db.execute("SELECT uid, email, display_name FROM users WHERE uid = ?", (uid,)).fetchone()
+    user = db.execute("SELECT uid, email, display_name, account_name, google_sub FROM users WHERE uid = ?", (uid,)).fetchone()
     return {
         "token": token,
         "expiresAt": now + SESSION_TTL_SECONDS,
         "uid": user["uid"],
         "email": user["email"],
         "displayName": user["display_name"],
+        "accountName": user["account_name"],
+        "googleLinked": bool(user["google_sub"]),
     }
 
 
@@ -321,8 +327,7 @@ def public_config():
     return {"googleClientId": GOOGLE_WEB_CLIENT_ID}
 
 
-@app.post(f"{API_PATH}/session")
-def create_session(request: GoogleSessionRequest):
+def verified_google_identity(request: GoogleSessionRequest):
     if not GOOGLE_WEB_CLIENT_ID:
         raise HTTPException(status_code=503, detail="Trip sharing is not configured on the server")
     try:
@@ -342,18 +347,107 @@ def create_session(request: GoogleSessionRequest):
     display_name = str(claims.get("name") or email).strip()[:120]
     if not uid:
         raise HTTPException(status_code=401, detail="Google sign-in did not include an account ID")
+    return uid, email, display_name
+
+
+@app.post(f"{API_PATH}/session")
+def create_session(request: GoogleSessionRequest):
+    google_sub, email, display_name = verified_google_identity(request)
 
     now = int(time.time())
     with database() as db:
-        email_owner = db.execute("SELECT uid FROM users WHERE email = ? COLLATE NOCASE AND uid != ?", (email, uid)).fetchone()
+        linked = db.execute("SELECT uid FROM users WHERE google_sub = ?", (google_sub,)).fetchone()
+        if linked:
+            uid = linked["uid"]
+            email_owner = db.execute(
+                "SELECT uid FROM users WHERE email = ? COLLATE NOCASE AND uid != ?", (email, uid)
+            ).fetchone()
+            if email_owner:
+                raise HTTPException(status_code=409, detail="This Google email is already used by another Tripper account")
+            db.execute("UPDATE users SET email = ?, display_name = ? WHERE uid = ?", (email, display_name, uid))
+            return issue_session(db, uid, now)
+
+        email_owner = db.execute(
+            "SELECT uid, account_name FROM users WHERE email = ? COLLATE NOCASE", (email,)
+        ).fetchone()
         if email_owner:
-            raise HTTPException(status_code=409, detail="This email belongs to a local Trip Planner account. Sign in with its account name and password.")
+            if email_owner["account_name"]:
+                raise HTTPException(status_code=409, detail="Sign in to your Tripper account, then link this Google account from the account panel")
+            uid = email_owner["uid"]
+            db.execute("UPDATE users SET google_sub = ?, display_name = ? WHERE uid = ?", (google_sub, display_name, uid))
+            return issue_session(db, uid, now)
+
+        uid = google_sub
         db.execute(
-            """INSERT INTO users(uid, email, display_name, created_at) VALUES(?, ?, ?, ?)
-               ON CONFLICT(uid) DO UPDATE SET email = excluded.email, display_name = excluded.display_name""",
-            (uid, email, display_name, now),
+            """INSERT INTO users(uid, email, display_name, created_at, google_sub)
+               VALUES(?, ?, ?, ?, ?)""",
+            (uid, email, display_name, now, google_sub),
         )
         return issue_session(db, uid, now)
+
+
+@app.post(f"{API_PATH}/accounts/link-google")
+def link_google_account(request: GoogleSessionRequest, user: CurrentUser):
+    if not user.get("account_name"):
+        raise HTTPException(status_code=409, detail="Sign in with your Tripper account name and password before linking Google")
+    google_sub, email, display_name = verified_google_identity(request)
+    now = int(time.time())
+
+    with database() as db:
+        current = db.execute("SELECT uid, google_sub FROM users WHERE uid = ?", (user["uid"],)).fetchone()
+        if current is None:
+            raise HTTPException(status_code=401, detail="Sign in again before linking Google")
+        if current["google_sub"] and current["google_sub"] != google_sub:
+            raise HTTPException(status_code=409, detail="This Tripper account is already linked to a different Google account")
+
+        source = db.execute("SELECT uid, account_name FROM users WHERE google_sub = ?", (google_sub,)).fetchone()
+        source_uid = source["uid"] if source else None
+        if source_uid and source_uid != user["uid"] and source["account_name"]:
+            raise HTTPException(status_code=409, detail="This Google account is already linked to another Tripper account")
+        email_owner = db.execute(
+            "SELECT uid FROM users WHERE email = ? COLLATE NOCASE AND uid NOT IN (?, ?)",
+            (email, user["uid"], source_uid or user["uid"]),
+        ).fetchone()
+        if email_owner:
+            raise HTTPException(status_code=409, detail="This Google email is already used by another Tripper account")
+
+        if source_uid and source_uid != user["uid"]:
+            db.execute("UPDATE trips SET owner_uid = ? WHERE owner_uid = ?", (user["uid"], source_uid))
+            db.execute(
+                """INSERT OR IGNORE INTO trip_members(trip_id, uid, role)
+                   SELECT trip_id, ?, role FROM trip_members WHERE uid = ?""",
+                (user["uid"], source_uid),
+            )
+            db.execute("DELETE FROM trip_members WHERE uid = ?", (source_uid,))
+            db.execute(
+                """INSERT OR IGNORE INTO trip_members(trip_id, uid, role)
+                   SELECT id, ?, 'owner' FROM trips WHERE owner_uid = ?""",
+                (user["uid"], user["uid"]),
+            )
+            db.execute("UPDATE trip_members SET role = 'owner' WHERE uid = ? AND trip_id IN (SELECT id FROM trips WHERE owner_uid = ?)",
+                       (user["uid"], user["uid"]))
+            db.execute("UPDATE trip_invites SET invited_uid = ? WHERE invited_uid = ?", (user["uid"], source_uid))
+            db.execute("UPDATE trip_invites SET created_by_uid = ? WHERE created_by_uid = ?", (user["uid"], source_uid))
+            db.execute("UPDATE sessions SET uid = ? WHERE uid = ?", (user["uid"], source_uid))
+            db.execute("DELETE FROM users WHERE uid = ?", (source_uid,))
+
+        db.execute(
+            "UPDATE users SET email = ?, google_sub = ?, display_name = ? WHERE uid = ?",
+            (email, google_sub, display_name, user["uid"]),
+        )
+        result = issue_session(db, user["uid"], now)
+        return result
+
+
+@app.get(f"{API_PATH}/session")
+def current_session(user: CurrentUser):
+    return {
+        "uid": user["uid"],
+        "email": user["email"],
+        "displayName": user["display_name"],
+        "accountName": user["account_name"],
+        "googleLinked": bool(user["google_sub"]),
+    }
 
 
 @app.post(f"{API_PATH}/accounts/register")
