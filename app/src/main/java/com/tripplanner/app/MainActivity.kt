@@ -405,6 +405,7 @@ private fun TripPlannerApp(
         }
     }
     var usingTripId by rememberSaveable { mutableStateOf(initialTripId) }
+    var pendingShareTripId by rememberSaveable { mutableStateOf<Long?>(null) }
     var editingTripId by rememberSaveable { mutableStateOf<Long?>(null) }
     var showExitConfirmation by rememberSaveable { mutableStateOf(false) }
     var pendingWidgetRequest by remember { mutableStateOf<WidgetLaunchRequest?>(null) }
@@ -579,6 +580,7 @@ private fun TripPlannerApp(
                         onManageTrips = { screen = Screen.TripManagement },
                         onUseExistingTrip = { usingTripId = null; screen = Screen.UseExistingTrip },
                         onOpenTrip = { usingTripId = it; screen = Screen.UseExistingTrip },
+                        onShareTrip = { tripId -> pendingShareTripId = tripId; screen = Screen.TripManagement },
                         onEditTrip = { editingTripId = it; screen = Screen.PlanNewTrip }
                     )
 
@@ -587,6 +589,8 @@ private fun TripPlannerApp(
                         appSkin = appSkin,
                         onAppSkinChange = { appSkin = it },
                         tokenStore = cloudTokenStore,
+                        initialShareTripId = pendingShareTripId,
+                        onShareTripHandled = { pendingShareTripId = null },
                         onSignOut = ::signOut,
                         onBack = { screen = Screen.MainMenu },
                         onNewTrip = {
@@ -677,6 +681,7 @@ private fun MainMenuScreen(
     onUseExistingTrip: () -> Unit,
     onAbout: () -> Unit,
     onOpenTrip: (Long) -> Unit,
+    onShareTrip: (Long) -> Unit,
     onEditTrip: (Long) -> Unit
 ) {
     val context = LocalContext.current
@@ -729,7 +734,8 @@ private fun MainMenuScreen(
     val repository = remember(database, authSession.accountId) { TripRepository(database, authSession.accountId) }
     PlannerHub(trips = trips,
         header = { AppHeaderBar(appSkin = appSkin, onAppSkinChange = onAppSkinChange, onAbout = onAbout) },
-        onPlan = onManageTrips, onTravel = onUseExistingTrip, onOpenTrip = onOpenTrip, onEditTrip = onEditTrip,
+        onPlan = onManageTrips, onTravel = onUseExistingTrip, onOpenTrip = onOpenTrip,
+        onEditTrip = onEditTrip, onShareTrip = onShareTrip,
         library = { GeneralLibrary(trips, repository) },
         account = {
             SectionHeading("Settings")
@@ -1131,7 +1137,9 @@ private fun TripManagementScreen(
     onBack: () -> Unit,
     onNewTrip: () -> Unit,
     onEditTrip: (Long) -> Unit,
-    tokenStore: TripCloudTokenStore
+    tokenStore: TripCloudTokenStore,
+    initialShareTripId: Long? = null,
+    onShareTripHandled: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val database = (context.applicationContext as TripPlannerApplication).database
@@ -1160,6 +1168,24 @@ private fun TripManagementScreen(
     var inviteEmail by rememberSaveable { mutableStateOf("") }
     var inviteStatus by remember { mutableStateOf<String?>(null) }
     var pendingTripExportId by rememberSaveable { mutableStateOf<Long?>(null) }
+
+    fun openShareTrip(id: Long) {
+        shareTripId = id
+        inviteEmail = ""
+        inviteStatus = "Saving trip to the server…"
+        coroutineScope.launch {
+            runCatching { syncManager.shareTrip(id) }
+                .onSuccess { shareTrip = it; inviteStatus = null }
+                .onFailure { inviteStatus = it.message ?: "Could not open sharing" }
+        }
+    }
+
+    LaunchedEffect(initialShareTripId) {
+        initialShareTripId?.let { id ->
+            openShareTrip(id)
+            onShareTripHandled()
+        }
+    }
     val exportTripLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri: Uri? ->
@@ -1230,16 +1256,7 @@ private fun TripManagementScreen(
         sharedTripIds = remember(trips, cloudTrips) {
             linkStore.links(authSession.accountId).map { it.first }.toSet()
         },
-        onShare = { id ->
-            shareTripId = id
-            inviteEmail = ""
-            inviteStatus = "Loading shared trip…"
-            coroutineScope.launch {
-                runCatching { syncManager.shareTrip(id) }
-                    .onSuccess { shareTrip = it; inviteStatus = null }
-                    .onFailure { inviteStatus = it.message ?: "Could not open sharing" }
-            }
-        },
+        onShare = ::openShareTrip,
         onExport = { tripId ->
             pendingTripExportId = tripId
             exportTripLauncher.launch("trip-planner-trip-" + tripId + ".json")
@@ -4223,6 +4240,7 @@ private fun MainMenuPreview() {
             onUseExistingTrip = {},
             onAbout = {},
             onOpenTrip = {},
+            onShareTrip = {},
             onEditTrip = {}
         )
     }

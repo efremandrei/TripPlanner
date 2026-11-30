@@ -106,6 +106,7 @@ private enum class HubTab(val label: String) { Home("Home"), Library("Saved item
 internal fun PlannerHub(
     trips: List<TripEntity>, header: @Composable () -> Unit,
     onPlan: () -> Unit, onTravel: () -> Unit, onOpenTrip: (Long) -> Unit, onEditTrip: (Long) -> Unit,
+    onShareTrip: (Long) -> Unit,
     library: @Composable () -> Unit, account: @Composable ColumnScope.() -> Unit
 ) {
     var tab by rememberSaveable { mutableStateOf(HubTab.Home) }
@@ -144,6 +145,12 @@ internal fun PlannerHub(
                 } else {
                     items(trips, key = { "home-trip-${it.id}" }) { trip ->
                         TripEntry(trip, { onOpenTrip(trip.id) }) {
+                            TextButton(onClick = { onShareTrip(trip.id) },
+                                contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                Icon(Icons.Outlined.Share, null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Share")
+                            }
                             ActionIcon("Edit ${trip.title}", Icons.Outlined.Edit) { onEditTrip(trip.id) }
                         }
                     }
@@ -229,6 +236,14 @@ internal fun TripBrowser(trips: List<TripEntity>, archived: List<TripEntity>, he
             items(visible, key = { it.id }) { trip ->
                 TripEntry(trip, { onEdit(trip.id) }, isShared = trip.id in sharedTripIds) {
                     var menu by remember { mutableStateOf(false) }
+                    if (!showArchive) {
+                        TextButton(onClick = { onShare(trip.id) },
+                            contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Icon(Icons.Outlined.Share, null)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Share")
+                        }
+                    }
                     Box {
                         ActionIcon("More actions for " + trip.title, Icons.Outlined.MoreVert) { menu = true }
                         DropdownMenu(menu, { menu = false }) {
