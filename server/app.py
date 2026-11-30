@@ -368,11 +368,13 @@ def create_session(request: GoogleSessionRequest):
             return issue_session(db, uid, now)
 
         email_owner = db.execute(
-            "SELECT uid, account_name FROM users WHERE email = ? COLLATE NOCASE", (email,)
+            "SELECT uid, account_name, google_sub FROM users WHERE email = ? COLLATE NOCASE", (email,)
         ).fetchone()
         if email_owner:
             if email_owner["account_name"]:
                 raise HTTPException(status_code=409, detail="Sign in to your Tripper account, then link this Google account from the account panel")
+            if email_owner["google_sub"] and email_owner["google_sub"] != google_sub:
+                raise HTTPException(status_code=409, detail="This Google email is already connected to a different Google identity")
             uid = email_owner["uid"]
             db.execute("UPDATE users SET google_sub = ?, display_name = ? WHERE uid = ?", (google_sub, display_name, uid))
             return issue_session(db, uid, now)
