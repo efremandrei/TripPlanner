@@ -1,18 +1,20 @@
 services:
   tripplanner-api:
     build: .
-    image: tripplanner-api:0.1.0
+    image: tripplanner-api:0.1.7
     container_name: tripplanner-api
     restart: unless-stopped
     environment:
       GOOGLE_WEB_CLIENT_ID: ${GOOGLE_WEB_CLIENT_ID:?configure the Google OAuth web client ID}
       DATA_DIR: /app/data
+      LOKI_PUSH_URL: http://loki:3100/loki/api/v1/push
     volumes:
       - tripplanner_data:/app/data
     networks:
       route:
         aliases:
           - tripplanner-api
+      egress: {}
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
@@ -35,3 +37,6 @@ networks:
     name: tripplanner_route
     driver: bridge
     internal: true
+  egress:
+    name: tripplanner_egress
+    driver: bridge

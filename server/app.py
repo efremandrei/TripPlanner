@@ -1,9 +1,14 @@
 import hashlib
+import asyncio
+import json
+import logging
 import os
+import re
 import secrets
 import sqlite3
 import time
 import uuid
+import urllib.request
 from contextlib import contextmanager
 from typing import Annotated
 
@@ -11,17 +16,22 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2 import id_token
 from pydantic import BaseModel, Field
+from fastapi.staticfiles import StaticFiles
 
 
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.7"
 BASE_PATH = "/tripper"
 API_PATH = f"{BASE_PATH}/api/v1"
+WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
 DATA_DIR = os.environ.get("DATA_DIR", "/app/data")
 DATABASE_PATH = os.path.join(DATA_DIR, "tripplanner.sqlite3")
 GOOGLE_WEB_CLIENT_ID = os.environ.get("GOOGLE_WEB_CLIENT_ID", "").strip()
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 MAX_SNAPSHOT_BYTES = 750_000
 MAX_MEMBERS = 20
+PASSWORD_ITERATIONS = 600_000
+LOKI_PUSH_URL = os.environ.get("LOKI_PUSH_URL", "").strip()
+logger = logging.getLogger("tripplanner.access")
 
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -32,6 +42,58 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+
+
+def push_access_log(event: dict):
+    """Send sanitized request metadata to Loki without blocking the response."""
+    line = json.dumps(event, separators=(",", ":"))
+    logger.info(line)
+    if not LOKI_PUSH_URL:
+        return
+    payload = json.dumps({
+        "streams": [{
+            "stream": {"dataset": "app_http", "service": "tripplanner-api"},
+            "values": [[str(int(event["timestamp_ns"])), line]],
+        }]
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        LOKI_PUSH_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=1):
+            pass
+    except Exception:
+        logger.warning("Could not push request log to Loki")
+
+
+@app.middleware("http")
+async def access_log(request, call_next):
+    started = time.perf_counter()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        duration_ms = round((time.perf_counter() - started) * 1000, 3)
+        route = request.scope.get("route")
+        client_ip = request.headers.get("cf-connecting-ip")
+        if not client_ip:
+            client_ip = request.client.host if request.client else ""
+        event = {
+            "timestamp_ns": time.time_ns(),
+            "host": request.headers.get("host", "").split(":", 1)[0],
+            "method": request.method,
+            "path": route.path if route else "/tripper/{unmatched}",
+            "status": status,
+            "duration_ms": duration_ms,
+            "client_ip": client_ip,
+            "country": request.headers.get("cf-ipcountry", ""),
+        }
+        asyncio.get_running_loop().create_task(asyncio.to_thread(push_access_log, event))
 
 
 @contextmanager
@@ -59,7 +121,10 @@ def initialize_database():
                 uid TEXT PRIMARY KEY,
                 email TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 display_name TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                account_name TEXT,
+                password_salt TEXT,
+                password_hash TEXT
             );
             CREATE TABLE IF NOT EXISTS sessions (
                 token_hash TEXT PRIMARY KEY,
@@ -87,6 +152,7 @@ def initialize_database():
                 id TEXT PRIMARY KEY,
                 trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
                 invited_email TEXT NOT NULL COLLATE NOCASE,
+                invited_uid TEXT REFERENCES users(uid) ON DELETE CASCADE,
                 created_by_uid TEXT NOT NULL REFERENCES users(uid),
                 created_at INTEGER NOT NULL,
                 status TEXT NOT NULL CHECK(status IN ('pending', 'accepted', 'revoked')),
@@ -95,6 +161,19 @@ def initialize_database():
             CREATE INDEX IF NOT EXISTS trip_invites_email_idx ON trip_invites(invited_email, status);
             """
         )
+        user_columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
+        for column, definition in (
+            ("account_name", "TEXT"),
+            ("password_salt", "TEXT"),
+            ("password_hash", "TEXT"),
+        ):
+            if column not in user_columns:
+                db.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+        invite_columns = {row["name"] for row in db.execute("PRAGMA table_info(trip_invites)")}
+        if "invited_uid" not in invite_columns:
+            db.execute("ALTER TABLE trip_invites ADD COLUMN invited_uid TEXT REFERENCES users(uid) ON DELETE CASCADE")
+        db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_account_name_idx ON users(account_name COLLATE NOCASE) WHERE account_name IS NOT NULL")
+        db.execute("CREATE INDEX IF NOT EXISTS trip_invites_uid_idx ON trip_invites(invited_uid, status)")
 
 
 initialize_database()
@@ -102,6 +181,11 @@ initialize_database()
 
 class GoogleSessionRequest(BaseModel):
     id_token: str = Field(min_length=20, max_length=10_000)
+
+
+class LocalAccountRequest(BaseModel):
+    account_name: str = Field(min_length=3, max_length=32)
+    password: str = Field(min_length=8, max_length=128)
 
 
 class CreateTripRequest(BaseModel):
@@ -152,6 +236,34 @@ def normalize_email(email: str) -> str:
     return normalized
 
 
+def normalize_account_name(account_name: str) -> str:
+    normalized = account_name.strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{2,31}", normalized):
+        raise HTTPException(status_code=422, detail="Use 3–32 letters, numbers, dots, dashes, or underscores for the account name")
+    return normalized
+
+
+def password_digest(password: str, salt: bytes) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS)
+
+
+def issue_session(db: sqlite3.Connection, uid: str, now: int):
+    token = secrets.token_urlsafe(48)
+    db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+    db.execute(
+        "INSERT INTO sessions(token_hash, uid, expires_at, created_at) VALUES(?, ?, ?, ?)",
+        (token_hash(token), uid, now + SESSION_TTL_SECONDS, now),
+    )
+    user = db.execute("SELECT uid, email, display_name FROM users WHERE uid = ?", (uid,)).fetchone()
+    return {
+        "token": token,
+        "expiresAt": now + SESSION_TTL_SECONDS,
+        "uid": user["uid"],
+        "email": user["email"],
+        "displayName": user["display_name"],
+    }
+
+
 def trip_response(db: sqlite3.Connection, trip_id: str, uid: str):
     trip = db.execute(
         """SELECT trips.id, trips.owner_uid, trips.title, trips.snapshot,
@@ -163,7 +275,9 @@ def trip_response(db: sqlite3.Connection, trip_id: str, uid: str):
     if trip is None:
         raise HTTPException(status_code=404, detail="Shared trip not found")
     members = db.execute(
-        """SELECT users.uid, users.email, users.display_name, trip_members.role
+        """SELECT users.uid,
+                  CASE WHEN users.account_name IS NOT NULL THEN users.account_name ELSE users.email END AS email,
+                  users.display_name, trip_members.role
            FROM trip_members JOIN users USING(uid)
            WHERE trip_members.trip_id = ? ORDER BY trip_members.role, users.email""",
         (trip_id,),
@@ -202,6 +316,11 @@ def health():
     return {"status": "ok", "app": "tripplanner-collaboration", "version": APP_VERSION}
 
 
+@app.get(f"{BASE_PATH}/config")
+def public_config():
+    return {"googleClientId": GOOGLE_WEB_CLIENT_ID}
+
+
 @app.post(f"{API_PATH}/session")
 def create_session(request: GoogleSessionRequest):
     if not GOOGLE_WEB_CLIENT_ID:
@@ -225,25 +344,50 @@ def create_session(request: GoogleSessionRequest):
         raise HTTPException(status_code=401, detail="Google sign-in did not include an account ID")
 
     now = int(time.time())
-    token = secrets.token_urlsafe(48)
     with database() as db:
+        email_owner = db.execute("SELECT uid FROM users WHERE email = ? COLLATE NOCASE AND uid != ?", (email, uid)).fetchone()
+        if email_owner:
+            raise HTTPException(status_code=409, detail="This email belongs to a local Trip Planner account. Sign in with its account name and password.")
         db.execute(
             """INSERT INTO users(uid, email, display_name, created_at) VALUES(?, ?, ?, ?)
                ON CONFLICT(uid) DO UPDATE SET email = excluded.email, display_name = excluded.display_name""",
             (uid, email, display_name, now),
         )
-        db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+        return issue_session(db, uid, now)
+
+
+@app.post(f"{API_PATH}/accounts/register")
+def register_account(request: LocalAccountRequest):
+    account_name = normalize_account_name(request.account_name)
+    now = int(time.time())
+    salt = secrets.token_bytes(16)
+    uid = f"local:{uuid.uuid4().hex}"
+    synthetic_email = f"{account_name}@local.tripplanner.invalid"
+    with database() as db:
+        if db.execute("SELECT 1 FROM users WHERE account_name = ? COLLATE NOCASE", (account_name,)).fetchone():
+            raise HTTPException(status_code=409, detail="That account name is already registered")
         db.execute(
-            "INSERT INTO sessions(token_hash, uid, expires_at, created_at) VALUES(?, ?, ?, ?)",
-            (token_hash(token), uid, now + SESSION_TTL_SECONDS, now),
+            """INSERT INTO users(uid, email, display_name, created_at, account_name, password_salt, password_hash)
+               VALUES(?, ?, ?, ?, ?, ?, ?)""",
+            (uid, synthetic_email, request.account_name.strip(), now, account_name, salt.hex(), password_digest(request.password, salt).hex()),
         )
-    return {
-        "token": token,
-        "expiresAt": now + SESSION_TTL_SECONDS,
-        "uid": uid,
-        "email": email,
-        "displayName": display_name,
-    }
+        return issue_session(db, uid, now)
+
+
+@app.post(f"{API_PATH}/accounts/login")
+def login_account(request: LocalAccountRequest):
+    account_name = normalize_account_name(request.account_name)
+    with database() as db:
+        user = db.execute(
+            "SELECT uid, password_salt, password_hash FROM users WHERE account_name = ? COLLATE NOCASE",
+            (account_name,),
+        ).fetchone()
+        if user is None or not user["password_salt"] or not user["password_hash"]:
+            raise HTTPException(status_code=401, detail="Account name or password is incorrect")
+        actual = password_digest(request.password, bytes.fromhex(user["password_salt"]))
+        if not secrets.compare_digest(actual.hex(), user["password_hash"]):
+            raise HTTPException(status_code=401, detail="Account name or password is incorrect")
+        return issue_session(db, user["uid"], int(time.time()))
 
 
 @app.delete(f"{API_PATH}/session")
@@ -307,16 +451,37 @@ def update_trip(trip_id: str, request: UpdateTripRequest, user: CurrentUser):
 
 @app.post(f"{API_PATH}/trips/{{trip_id}}/invites")
 def create_invite(trip_id: str, request: InviteRequest, user: CurrentUser):
-    email = normalize_email(request.email)
+    identifier = request.email.strip()
+    invited_uid = None
+    if "@" in identifier:
+        identifier = normalize_email(identifier)
+    else:
+        identifier = normalize_account_name(identifier)
     now = int(time.time() * 1000)
     with database() as db:
         require_trip_owner(db, trip_id, user["uid"])
-        if email == user["email"].lower():
+        if "@" in identifier:
+            recipient = db.execute("SELECT uid FROM users WHERE email = ? COLLATE NOCASE", (identifier,)).fetchone()
+            invited_uid = recipient["uid"] if recipient else None
+            display_identifier = identifier
+        else:
+            recipient = db.execute(
+                "SELECT uid, account_name FROM users WHERE account_name = ? COLLATE NOCASE",
+                (identifier,),
+            ).fetchone()
+            if recipient is None:
+                raise HTTPException(status_code=404, detail="No Trip Planner account has that account name")
+            invited_uid = recipient["uid"]
+            display_identifier = recipient["account_name"]
+        if invited_uid == user["uid"] or ("@" in identifier and identifier == user["email"].lower()):
             raise HTTPException(status_code=409, detail="You already own this trip")
         existing_member = db.execute(
+            "SELECT 1 FROM trip_members WHERE trip_id = ? AND uid = ?",
+            (trip_id, invited_uid),
+        ).fetchone() if invited_uid else db.execute(
             """SELECT 1 FROM trip_members JOIN users USING(uid)
                WHERE trip_members.trip_id = ? AND lower(users.email) = ?""",
-            (trip_id, email),
+            (trip_id, identifier),
         ).fetchone()
         if existing_member:
             raise HTTPException(status_code=409, detail="That person already has access")
@@ -324,18 +489,19 @@ def create_invite(trip_id: str, request: InviteRequest, user: CurrentUser):
         if count >= MAX_MEMBERS:
             raise HTTPException(status_code=409, detail=f"A trip can have up to {MAX_MEMBERS} people")
         pending = db.execute(
-            """SELECT id FROM trip_invites WHERE trip_id = ? AND invited_email = ? AND status = 'pending'""",
-            (trip_id, email),
+            """SELECT id FROM trip_invites WHERE trip_id = ? AND status = 'pending'
+               AND ((? IS NOT NULL AND invited_uid = ?) OR (? IS NULL AND invited_email = ?))""",
+            (trip_id, invited_uid, invited_uid, invited_uid, identifier),
         ).fetchone()
         if pending:
-            return {"id": pending["id"], "email": email, "status": "pending"}
+            return {"id": pending["id"], "email": display_identifier, "status": "pending"}
         invite_id = uuid.uuid4().hex
         db.execute(
-            """INSERT INTO trip_invites(id, trip_id, invited_email, created_by_uid, created_at, status)
-               VALUES(?, ?, ?, ?, ?, 'pending')""",
-            (invite_id, trip_id, email, user["uid"], now),
+            """INSERT INTO trip_invites(id, trip_id, invited_email, invited_uid, created_by_uid, created_at, status)
+               VALUES(?, ?, ?, ?, ?, ?, 'pending')""",
+            (invite_id, trip_id, identifier, invited_uid, user["uid"], now),
         )
-        return {"id": invite_id, "email": email, "status": "pending"}
+        return {"id": invite_id, "email": display_identifier, "status": "pending"}
 
 
 @app.get(f"{API_PATH}/trips/{{trip_id}}/invites")
@@ -367,12 +533,14 @@ def list_my_invites(user: CurrentUser):
         rows = db.execute(
             """SELECT trip_invites.id, trip_invites.invited_email AS email,
                       trip_invites.created_at AS createdAt, trips.id AS tripId,
-                      trips.title, users.display_name AS ownerName, users.email AS ownerEmail
+                      trips.title, users.display_name AS ownerName,
+                      CASE WHEN users.account_name IS NOT NULL THEN users.account_name ELSE users.email END AS ownerEmail
                FROM trip_invites JOIN trips ON trips.id = trip_invites.trip_id
                JOIN users ON users.uid = trip_invites.created_by_uid
-               WHERE trip_invites.invited_email = ? AND trip_invites.status = 'pending'
+               WHERE (trip_invites.invited_email = ? COLLATE NOCASE OR trip_invites.invited_uid = ?)
+                 AND trip_invites.status = 'pending'
                ORDER BY trip_invites.created_at DESC""",
-            (user["email"].lower(),),
+            (user["email"].lower(), user["uid"]),
         ).fetchall()
         return {"invites": [dict(row) for row in rows]}
 
@@ -381,13 +549,16 @@ def list_my_invites(user: CurrentUser):
 def accept_invite(invite_id: str, user: CurrentUser):
     with database() as db:
         invite = db.execute(
-            """SELECT trip_id, invited_email FROM trip_invites
+            """SELECT trip_id, invited_email, invited_uid FROM trip_invites
                WHERE id = ? AND status = 'pending'""",
             (invite_id,),
         ).fetchone()
         if invite is None:
             raise HTTPException(status_code=404, detail="Invitation is no longer available")
-        if invite["invited_email"].lower() != user["email"].lower():
+        if invite["invited_uid"]:
+            if invite["invited_uid"] != user["uid"]:
+                raise HTTPException(status_code=403, detail="This invitation belongs to a different Trip Planner account")
+        elif invite["invited_email"].lower() != user["email"].lower():
             raise HTTPException(status_code=403, detail="This invitation belongs to a different Google account")
         count = db.execute(
             "SELECT COUNT(*) AS n FROM trip_members WHERE trip_id = ?",
@@ -411,3 +582,6 @@ def remove_member(trip_id: str, member_uid: str, user: CurrentUser):
             raise HTTPException(status_code=409, detail="The owner cannot remove themselves")
         db.execute("DELETE FROM trip_members WHERE trip_id = ? AND uid = ?", (trip_id, member_uid))
     return {"ok": True}
+
+
+app.mount(BASE_PATH, StaticFiles(directory=WEB_DIR, html=True), name="tripplanner-web")

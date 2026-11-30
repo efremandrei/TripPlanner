@@ -1,0 +1,42 @@
+services:
+  tripplanner-api:
+    build:
+      context: /share/Container/TripPlanner/server
+      dockerfile: Dockerfile
+    image: tripplanner-api:0.1.7
+    container_name: tripplanner-api
+    restart: unless-stopped
+    env_file:
+      - /share/Container/TripPlanner/.env
+    environment:
+      DATA_DIR: /app/data
+      LOKI_PUSH_URL: http://loki:3100/loki/api/v1/push
+    volumes:
+      - tripplanner_data:/app/data
+    networks:
+      route:
+        aliases:
+          - tripplanner-api
+      egress: {}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/tripper/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  tripplanner_data:
+    name: tripplanner_data
+networks:
+  route:
+    name: tripplanner_route
+    external: true
+  egress:
+    name: tripplanner_egress
+    driver: bridge

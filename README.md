@@ -46,6 +46,12 @@ PLACES_API_KEY=...
 
 The app uses Android Credential Manager for Google sign-in. If `GOOGLE_WEB_CLIENT_ID` is missing, the APK still builds and local accounts still work, but the Google login button will show that the APK needs to be rebuilt with that value.
 
+## Trip Planner website accounts
+
+The server-hosted website supports account-name/password registration and login at `/tripper/`, alongside verified Google sign-in. Website account names are 3–32 letters, numbers, dots, dashes, or underscores; website passwords must be at least 8 characters. Passwords are stored as salted PBKDF2-HMAC-SHA256 hashes. An organizer can invite another website account by account name, or invite a Google user by email. These website accounts are separate from the app's on-device local accounts; Google sign-in remains the shared identity between the website and Android app.
+
+To share a trip, open **⋮ → Share & invite** in Android, or open the trip's **Travelers** panel on the website. The selected trip is saved to the server first. Invite travelers by email or account name, then copy/share its private trip link; the link opens only for invited travelers who sign in.
+
 Release builds intentionally remove Google key values unless this is set:
 
 ```properties

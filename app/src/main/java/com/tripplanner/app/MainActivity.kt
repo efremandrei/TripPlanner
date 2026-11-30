@@ -1,7 +1,11 @@
 package com.tripplanner.app
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.util.Base64
@@ -35,6 +39,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -60,6 +65,7 @@ import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -161,6 +167,13 @@ import java.util.UUID
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+
+private fun serverTripLink(cloudTripId: String): String =
+    Uri.parse("${BuildConfig.TRIP_API_BASE_URL.trimEnd('/')}/")
+        .buildUpon()
+        .appendQueryParameter("trip", cloudTripId)
+        .build()
+        .toString()
 
 class MainActivity : ComponentActivity() {
     private var startupReady = false
@@ -1245,9 +1258,45 @@ private fun TripManagementScreen(
             onDismissRequest = { shareTripId = null; shareTrip = null },
             title = { Text("Share trip") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text(shareTrip?.title ?: trips.firstOrNull { it.id == shareTripId }?.title.orEmpty())
                     shareTrip?.let { shared ->
+                        Text("Saved to the Trip Planner server", color = MaterialTheme.colorScheme.primary)
+                        Text("Invite a traveler, then send them this private link.", style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    val link = serverTripLink(shared.id)
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("Trip Planner link", link))
+                                    inviteStatus = "Private trip link copied"
+                                }
+                            ) {
+                                Icon(Icons.Outlined.ContentCopy, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Copy link")
+                            }
+                            OutlinedButton(
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    val link = serverTripLink(shared.id)
+                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, "Join my trip: ${shared.title}")
+                                        putExtra(Intent.EXTRA_TEXT, "${shared.title}\n$link\nSign in with the account I invited to open this private trip.")
+                                    }
+                                    context.startActivity(Intent.createChooser(sendIntent, "Share trip link"))
+                                }
+                            ) {
+                                Icon(Icons.Outlined.Share, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Share via…")
+                            }
+                        }
                         Text("People with access", style = MaterialTheme.typography.titleSmall)
                         shared.members.forEach { member ->
                             Text("${member.displayName.ifBlank { member.email }}  •  ${member.role}")
@@ -1258,7 +1307,7 @@ private fun TripManagementScreen(
                         }
                     }
                     if (shareTrip?.role == "owner" || shareTrip == null) {
-                        OutlinedTextField(inviteEmail, { inviteEmail = it }, label = { Text("Google account email") },
+                        OutlinedTextField(inviteEmail, { inviteEmail = it }, label = { Text("Email or account name") },
                             singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
                     inviteStatus?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
@@ -1276,7 +1325,7 @@ private fun TripManagementScreen(
                     TextButton(onClick = {
                         val id = shareTripId ?: return@TextButton
                         val email = inviteEmail.trim()
-                        if (email.isBlank()) { inviteStatus = "Enter their Google account email"; return@TextButton }
+                        if (email.isBlank()) { inviteStatus = "Enter their email or Trip Planner account name"; return@TextButton }
                         coroutineScope.launch {
                             inviteStatus = "Sending invite…"
                             runCatching { syncManager.invite(id, email) }

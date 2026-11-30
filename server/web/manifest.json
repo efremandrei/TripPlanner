@@ -1,0 +1,12 @@
+{
+  "name": "Trip Planner",
+  "short_name": "Trip Planner",
+  "start_url": "/tripper/",
+  "scope": "/tripper/",
+  "display": "standalone",
+  "background_color": "#fff9ed",
+  "theme_color": "#087f73",
+  "icons": [
+    { "src": "/tripper/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}
