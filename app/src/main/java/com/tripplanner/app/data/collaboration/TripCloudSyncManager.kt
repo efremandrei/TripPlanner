@@ -55,6 +55,15 @@ class TripCloudSyncManager(
             ?: error("Shared trip could not be loaded")
     }
 
+    suspend fun createJoinLink(localTripId: Long): String {
+        val token = requireToken()
+        val link = linkStore.get(accountId, localTripId) ?: run {
+            shareTrip(localTripId)
+            linkStore.get(accountId, localTripId) ?: error("Shared trip could not be loaded")
+        }
+        return api.createJoinLink(token, link.remoteId)
+    }
+
     suspend fun syncTripAfterSave(localTripId: Long): CloudTrip? {
         val token = tokenStore.get() ?: return null
         val link = linkStore.get(accountId, localTripId) ?: return null

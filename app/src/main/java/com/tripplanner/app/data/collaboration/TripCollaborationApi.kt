@@ -110,6 +110,12 @@ class TripCollaborationApi {
         CloudInvite(response.getString("id"), response.getString("email"))
     }
 
+    suspend fun createJoinLink(token: String, tripId: String): String = withContext(Dispatchers.IO) {
+        val response = request("POST", "/api/v1/trips/${tripId.urlPathPart()}/join-link", token)
+        val relative = response.getString("url")
+        URL(URL(baseUrl.trimEnd('/') + "/"), relative).toString()
+    }
+
     suspend fun revokeInvite(token: String, tripId: String, inviteId: String) = withContext(Dispatchers.IO) {
         request("DELETE", "/api/v1/trips/${tripId.urlPathPart()}/invites/${inviteId.urlPathPart()}", token)
         Unit

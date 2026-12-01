@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
 
 
-APP_VERSION = "0.1.8"
+APP_VERSION = "0.1.9"
 BASE_PATH = "/tripper"
 API_PATH = f"{BASE_PATH}/api/v1"
 WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
@@ -160,6 +160,16 @@ def initialize_database():
                 UNIQUE(trip_id, invited_email, status)
             );
             CREATE INDEX IF NOT EXISTS trip_invites_email_idx ON trip_invites(invited_email, status);
+            CREATE TABLE IF NOT EXISTS trip_join_links (
+                id TEXT PRIMARY KEY,
+                trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_by_uid TEXT NOT NULL REFERENCES users(uid),
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS trip_join_links_trip_idx ON trip_join_links(trip_id, revoked_at);
             """
         )
         user_columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
@@ -668,6 +678,53 @@ def accept_invite(invite_id: str, user: CurrentUser):
         )
         db.execute("UPDATE trip_invites SET status = 'accepted' WHERE id = ?", (invite_id,))
         return trip_response(db, invite["trip_id"], user["uid"])
+
+
+@app.post(f"{API_PATH}/trips/{{trip_id}}/join-link")
+def create_join_link(trip_id: str, user: CurrentUser):
+    now = int(time.time() * 1000)
+    token = secrets.token_urlsafe(32)
+    with database() as db:
+        require_trip_owner(db, trip_id, user["uid"])
+        count = db.execute("SELECT COUNT(*) AS n FROM trip_members WHERE trip_id = ?", (trip_id,)).fetchone()["n"]
+        if count >= MAX_MEMBERS:
+            raise HTTPException(status_code=409, detail=f"A trip can have up to {MAX_MEMBERS} people")
+        db.execute("UPDATE trip_join_links SET revoked_at = ? WHERE trip_id = ? AND revoked_at IS NULL", (now, trip_id))
+        link_id = uuid.uuid4().hex
+        expires_at = now + 30 * 24 * 60 * 60 * 1000
+        db.execute(
+            "INSERT INTO trip_join_links(id, trip_id, token_hash, created_by_uid, created_at, expires_at) VALUES(?, ?, ?, ?, ?, ?)",
+            (link_id, trip_id, hashlib.sha256(token.encode()).hexdigest(), user["uid"], now, expires_at),
+        )
+    return {"url": f"{BASE_PATH}/?join={token}", "expiresAt": expires_at}
+
+
+@app.delete(f"{API_PATH}/trips/{{trip_id}}/join-link")
+def revoke_join_link(trip_id: str, user: CurrentUser):
+    with database() as db:
+        require_trip_owner(db, trip_id, user["uid"])
+        db.execute("UPDATE trip_join_links SET revoked_at = ? WHERE trip_id = ? AND revoked_at IS NULL", (int(time.time() * 1000), trip_id))
+    return {"ok": True}
+
+
+@app.post(f"{API_PATH}/join-links/{{token}}/accept")
+def accept_join_link(token: str, user: CurrentUser):
+    token_digest = hashlib.sha256(token.encode()).hexdigest()
+    now = int(time.time() * 1000)
+    with database() as db:
+        link = db.execute(
+            "SELECT id, trip_id, expires_at, revoked_at FROM trip_join_links WHERE token_hash = ?",
+            (token_digest,),
+        ).fetchone()
+        if link is None or link["revoked_at"] is not None or link["expires_at"] <= now:
+            raise HTTPException(status_code=404, detail="This join link has expired or was cancelled")
+        existing = db.execute("SELECT 1 FROM trip_members WHERE trip_id = ? AND uid = ?", (link["trip_id"], user["uid"])).fetchone()
+        if not existing:
+            count = db.execute("SELECT COUNT(*) AS n FROM trip_members WHERE trip_id = ?", (link["trip_id"],)).fetchone()["n"]
+            if count >= MAX_MEMBERS:
+                raise HTTPException(status_code=409, detail="This trip already has the maximum number of people")
+            db.execute("INSERT INTO trip_members(trip_id, uid, role) VALUES(?, ?, 'editor')", (link["trip_id"], user["uid"]))
+        return trip_response(db, link["trip_id"], user["uid"])
 
 
 @app.delete(f"{API_PATH}/trips/{{trip_id}}/members/{{member_uid}}")

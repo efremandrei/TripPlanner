@@ -222,8 +222,25 @@
     sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
     state.view = "trips";
     await loadPrivateData();
+    await acceptRequestedJoin();
     openRequestedTrip();
     paint();
+  }
+
+  async function acceptRequestedJoin() {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get("join");
+    if (!token || !state.session?.token) return;
+    const joined = await api(`/join-links/${encodeURIComponent(token)}/accept`, { method: "POST" });
+    await loadPrivateData();
+    state.selectedId = joined.id;
+    const trip = state.trips.find(item => item.id === joined.id);
+    state.draft = trip ? parseSnapshot(trip) : null;
+    state.editTitle = trip?.title || joined.title;
+    params.delete("join");
+    const query = params.toString();
+    history.replaceState(null, "", `${window.location.pathname}${query ? `?${query}` : ""}`);
+    toast("You joined the trip and can edit it now.");
   }
 
   function openRequestedTrip() {
@@ -411,8 +428,9 @@
       <div class="share-actions">
         <button class="btn soft small" data-action="copy-trip-link">Copy private link</button>
         <button class="btn ghost small" data-action="share-trip-link">Share link…</button>
+        ${owner ? `<button class="btn small" data-action="create-join-link">Create join link</button><button class="btn danger small" data-action="revoke-join-link">Revoke join link</button>` : ""}
       </div>
-      <div class="item-meta">This trip is saved on the server. Only invited travelers who sign in can open this link.</div>
+      <div class="item-meta">A join link lets anyone who receives it sign in or create an account and join as an editor. It expires after 30 days; creating another link replaces the old one.</div>
       ${owner ? `<form id="invite-form" class="invite-form"><input type="text" name="email" placeholder="Email or Trip Planner account name" required aria-label="Email or account name"><button class="btn small" type="submit">Invite</button></form>
         <div class="eyebrow">Waiting for them</div>${pending || `<div class="item-meta" style="margin-top:8px">No pending invitations.</div>`}` : `<div class="privacy"><span>✦</span><span>The organizer can invite or remove travelers.</span></div>`}
     </section>`;
@@ -542,6 +560,23 @@
           await copyText(url);
           toast("Private trip link copied. Only invited travelers can open it.");
         }
+      }
+      if (action === "create-join-link") {
+        const trip = selectedTrip();
+        const result = await api(`/trips/${encodeURIComponent(trip.id)}/join-link`, { method: "POST" });
+        const url = new URL(result.url, window.location.origin).toString();
+        if (navigator.share) {
+          try { await navigator.share({ title: `Join my trip: ${trip.title}`, text: "Sign in or create an account to join and edit this trip.", url }); }
+          catch (error) { if (error.name !== "AbortError") throw error; }
+        } else {
+          await copyText(url);
+          toast("Join link copied. It expires in 30 days.");
+        }
+      }
+      if (action === "revoke-join-link") {
+        const trip = selectedTrip();
+        await api(`/trips/${encodeURIComponent(trip.id)}/join-link`, { method: "DELETE" });
+        toast("The trip join link was revoked.");
       }
       if (action === "back-trips") {
         state.selectedId = null;
@@ -754,6 +789,7 @@
         state.session = { ...state.session, ...await api("/session") };
         sessionStorage.setItem(SESSION_KEY, JSON.stringify(state.session));
         await loadPrivateData();
+        await acceptRequestedJoin();
       }
       catch (error) { state.error = error.message; }
       openRequestedTrip();

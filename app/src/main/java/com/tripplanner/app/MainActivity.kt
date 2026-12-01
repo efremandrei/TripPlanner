@@ -1282,36 +1282,49 @@ private fun TripManagementScreen(
                     Text(shareTrip?.title ?: trips.firstOrNull { it.id == shareTripId }?.title.orEmpty())
                     shareTrip?.let { shared ->
                         Text("Saved to the Trip Planner server", color = MaterialTheme.colorScheme.primary)
-                        Text("Invite a traveler, then send them this private link.", style = MaterialTheme.typography.bodySmall)
+                        Text("Create a join link to let anyone you share it with sign in and edit this trip.", style = MaterialTheme.typography.bodySmall)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
                                 modifier = Modifier.weight(1f),
                                 onClick = {
-                                    val link = serverTripLink(shared.id)
-                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    clipboard.setPrimaryClip(ClipData.newPlainText("Trip Planner link", link))
-                                    inviteStatus = "Private trip link copied"
+                                    coroutineScope.launch {
+                                        inviteStatus = "Creating join link…"
+                                        runCatching { syncManager.createJoinLink(shareTripId ?: return@launch) }
+                                            .onSuccess { link ->
+                                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                clipboard.setPrimaryClip(ClipData.newPlainText("Trip Planner join link", link))
+                                                inviteStatus = "Join link copied. It expires in 30 days."
+                                            }
+                                            .onFailure { inviteStatus = it.message ?: "Join link could not be created" }
+                                    }
                                 }
                             ) {
                                 Icon(Icons.Outlined.ContentCopy, contentDescription = null)
                                 Spacer(Modifier.width(6.dp))
-                                Text("Copy link")
+                                Text("Copy join link")
                             }
                             OutlinedButton(
                                 modifier = Modifier.weight(1f),
                                 onClick = {
-                                    val link = serverTripLink(shared.id)
-                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(Intent.EXTRA_SUBJECT, "Join my trip: ${shared.title}")
-                                        putExtra(Intent.EXTRA_TEXT, "${shared.title}\n$link\nSign in with the account I invited to open this private trip.")
+                                    coroutineScope.launch {
+                                        inviteStatus = "Creating join link…"
+                                        runCatching { syncManager.createJoinLink(shareTripId ?: return@launch) }
+                                            .onSuccess { link ->
+                                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_SUBJECT, "Join my trip: ${shared.title}")
+                                                    putExtra(Intent.EXTRA_TEXT, "${shared.title}\nJoin and edit this trip: $link\nSign in or create a Trip Planner account to join.")
+                                                }
+                                                context.startActivity(Intent.createChooser(sendIntent, "Share trip invite"))
+                                                inviteStatus = "Join link ready. It expires in 30 days."
+                                            }
+                                            .onFailure { inviteStatus = it.message ?: "Join link could not be created" }
                                     }
-                                    context.startActivity(Intent.createChooser(sendIntent, "Share trip link"))
                                 }
                             ) {
                                 Icon(Icons.Outlined.Share, contentDescription = null)
                                 Spacer(Modifier.width(6.dp))
-                                Text("Share via…")
+                                Text("Share invite…")
                             }
                         }
                         Text("People with access", style = MaterialTheme.typography.titleSmall)
