@@ -29,6 +29,7 @@ data class CloudMember(
 data class CloudInvite(
     val id: String,
     val email: String,
+    val role: String = "editor",
     val tripId: String = "",
     val title: String = "",
     val ownerName: String = "",
@@ -102,12 +103,12 @@ class TripCollaborationApi {
         ))
     }
 
-    suspend fun invite(token: String, tripId: String, email: String): CloudInvite = withContext(Dispatchers.IO) {
+    suspend fun invite(token: String, tripId: String, email: String, role: String = "editor"): CloudInvite = withContext(Dispatchers.IO) {
         val response = request(
             "POST", "/api/v1/trips/${tripId.urlPathPart()}/invites", token,
-            JSONObject().put("email", email.trim())
+            JSONObject().put("email", email.trim()).put("role", role)
         )
-        CloudInvite(response.getString("id"), response.getString("email"))
+        CloudInvite(response.getString("id"), response.getString("email"), response.optString("role", role))
     }
 
     suspend fun createJoinLink(token: String, tripId: String): String = withContext(Dispatchers.IO) {
@@ -134,6 +135,7 @@ class TripCollaborationApi {
             CloudInvite(
                 id = invite.getString("id"),
                 email = invite.getString("email"),
+                role = invite.optString("role", "editor"),
                 tripId = invite.getString("tripId"),
                 title = invite.optString("title"),
                 ownerName = invite.optString("ownerName"),
@@ -203,7 +205,7 @@ class TripCollaborationApi {
         val pendingJson = json.optJSONArray("pendingInvites") ?: JSONArray()
         val pending = (0 until pendingJson.length()).map { index ->
             val invite = pendingJson.getJSONObject(index)
-            CloudInvite(invite.getString("id"), invite.getString("email"))
+            CloudInvite(invite.getString("id"), invite.getString("email"), invite.optString("role", "editor"))
         }
         return CloudTrip(
             id = json.getString("id"),

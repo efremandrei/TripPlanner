@@ -1166,12 +1166,14 @@ private fun TripManagementScreen(
     var shareTripId by rememberSaveable { mutableStateOf<Long?>(null) }
     var shareTrip by remember { mutableStateOf<CloudTrip?>(null) }
     var inviteEmail by rememberSaveable { mutableStateOf("") }
+    var inviteRole by rememberSaveable { mutableStateOf("viewer") }
     var inviteStatus by remember { mutableStateOf<String?>(null) }
     var pendingTripExportId by rememberSaveable { mutableStateOf<Long?>(null) }
 
     fun openShareTrip(id: Long) {
         shareTripId = id
         inviteEmail = ""
+        inviteRole = "viewer"
         inviteStatus = "Saving trip to the server…"
         coroutineScope.launch {
             runCatching { syncManager.shareTrip(id) }
@@ -1333,16 +1335,20 @@ private fun TripManagementScreen(
                         }
                         Text("People with access", style = MaterialTheme.typography.titleSmall)
                         shared.members.forEach { member ->
-                            Text("${member.displayName.ifBlank { member.email }}  •  ${member.role}")
+                            Text("${member.displayName.ifBlank { member.email }}  •  ${if (member.role == "viewer") "Read only" else member.role}")
                         }
                         if (shared.pendingInvites.isNotEmpty()) {
                             Text("Invited", style = MaterialTheme.typography.titleSmall)
-                            shared.pendingInvites.forEach { Text("${it.email}  •  pending") }
+                            shared.pendingInvites.forEach { Text("${it.email}  •  ${if (it.role == "viewer") "Read only" else "Read and write"} · pending") }
                         }
                     }
                     if (shareTrip?.role == "owner" || shareTrip == null) {
-                        OutlinedTextField(inviteEmail, { inviteEmail = it }, label = { Text("Email or account name") },
-                            singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(inviteEmail, { inviteEmail = it }, label = { Text("Gmail address") },
+                            singleLine = true, modifier = Modifier.fillMaxWidth(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(selected = inviteRole == "viewer", onClick = { inviteRole = "viewer" }, label = { Text("Read only") })
+                            FilterChip(selected = inviteRole == "editor", onClick = { inviteRole = "editor" }, label = { Text("Read and write") })
+                        }
                     }
                     inviteStatus?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
                     val localId = shareTripId
@@ -1353,17 +1359,17 @@ private fun TripManagementScreen(
                 }
             },
             confirmButton = {
-                if (shareTrip?.role == "editor") {
+                if (shareTrip != null && shareTrip?.role != "owner") {
                     TextButton(onClick = { shareTripId = null; shareTrip = null }) { Text("Done") }
                 } else {
                     TextButton(onClick = {
                         val id = shareTripId ?: return@TextButton
                         val email = inviteEmail.trim()
-                        if (email.isBlank()) { inviteStatus = "Enter their email or Trip Planner account name"; return@TextButton }
+                        if (email.isBlank()) { inviteStatus = "Enter their Gmail address"; return@TextButton }
                         coroutineScope.launch {
                             inviteStatus = "Sending invite…"
-                            runCatching { syncManager.invite(id, email) }
-                                .onSuccess { shareTrip = it; inviteEmail = ""; inviteStatus = "Invite sent" }
+                            runCatching { syncManager.invite(id, email, inviteRole) }
+                                .onSuccess { shareTrip = it; inviteEmail = ""; inviteStatus = "Invitation created. Email delivery depends on the server's email settings." }
                                 .onFailure { inviteStatus = it.message ?: "Invite could not be sent" }
                         }
                     }) { Text("Invite") }
@@ -2315,6 +2321,7 @@ private fun PlanNewTripScreen(
             authSession.accountId, database, cloudBackupRepository, cloudTokenStore, cloudLinkStore
         )
     }
+    val readOnlySharedTrip = savedTripId?.let { cloudLinkStore.get(authSession.accountId, it)?.role == "viewer" } == true
 
     LaunchedEffect(savedTripId, tripRepository) {
         if (savedTripId == null) {
@@ -2510,6 +2517,10 @@ private fun PlanNewTripScreen(
     }
 
     fun saveTrip(items: List<TripObjectDraft> = tripObjects.toList(), afterSave: () -> Unit = {}) {
+        if (readOnlySharedTrip) {
+            saveStatus = "This shared trip is read-only for your Google account"
+            return
+        }
         if (isSaving) return
         val pending = TripEditorSnapshot(destination, startDate, endDate, items)
         if (!pending.canSave) return
@@ -2631,8 +2642,8 @@ private fun PlanNewTripScreen(
                             Text("Unsaved changes", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                         }
                         if (savedTripId == null || hasChanges || editorPage == TripEditorPage.ItemEditor) {
-                        Button(onClick = { if (editorPage == TripEditorPage.ItemEditor) saveItem() else saveTrip() },
-                            enabled = snapshot.canSave && !isLoadingTrip && !isSaving &&
+                        if (!readOnlySharedTrip) Button(onClick = { if (editorPage == TripEditorPage.ItemEditor) saveItem() else saveTrip() },
+                            enabled = snapshot.canSave && !isLoadingTrip && !isSaving && !readOnlySharedTrip &&
                                 (if (editorPage == TripEditorPage.ItemEditor) canSaveObject else savedTripId == null || hasChanges),
                             modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(8.dp)) {
                             androidx.compose.material3.Icon(Icons.Outlined.Save, null)
@@ -2654,6 +2665,10 @@ private fun PlanNewTripScreen(
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            if (readOnlySharedTrip) {
+                Text("Read-only shared trip · changes cannot be saved", color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.labelLarge)
+            }
             if (savedTripId != null && editorPage != TripEditorPage.ItemEditor && editorPage != TripEditorPage.LibraryPicker) {
                 WorkspaceTabs(listOf("Trip", "Items", "Itinerary", "Map"),
                     if (editorPage == TripEditorPage.General) "Trip" else editorPage.name) {
@@ -2670,7 +2685,7 @@ private fun PlanNewTripScreen(
                             modifier = Modifier.fillMaxWidth(),
                             value = destination,
                             onValueChange = { destination = it; saveStatus = null },
-                            enabled = !isSaving,
+                            enabled = !isSaving && !readOnlySharedTrip,
                             label = { Text("Destination") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(

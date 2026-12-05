@@ -138,7 +138,7 @@
             <div class="auth-divider"><span>or</span></div>
             <div id="google-button" class="gsi-wrap"></div>
             <div id="auth-status" class="status" role="status">${escapeHtml(state.error)}</div>
-            <div class="privacy"><span>🔒</span><span>Trip details are only returned to you and the people who have been invited and accepted. Invite a registered account by its account name.</span></div>
+            <div class="privacy"><span>🔒</span><span>Sharing requires a Google account. Invite a Gmail address and choose whether they can view or edit.</span></div>
           </section>
         </main>
         <footer class="footer">Trip Planner · Plan together, wherever you go</footer>
@@ -337,14 +337,14 @@
       const snapshot = parseSnapshot(trip);
       const destination = snapshot.trip.destination || "Destination to be decided";
       return `<article class="card trip-card" role="button" tabindex="0" data-action="open-trip" data-id="${escapeHtml(trip.id)}" style="--trip-accent:${colors[index % colors.length]}">
-        <span class="pill">${trip.role === "owner" ? "✦ Organizer" : "✦ Collaborator"}</span>
+        <span class="pill">${trip.role === "owner" ? "✦ Organizer" : trip.role === "viewer" ? "Read only" : "Can edit"}</span>
         <h3>${escapeHtml(trip.title)}</h3><div class="destination">${escapeHtml(destination)}</div>
         <div class="item-meta" style="margin-top:8px">${escapeHtml(dateRange(snapshot))} · ${(snapshot.objects || []).length} plan items</div>
         ${memberStack(trip.members || [])}
       </article>`;
     }).join("");
     const inviteCards = state.invites.map(invite => `<article class="card invite-card">
-      <div><span class="pill">Trip invitation</span><h3>${escapeHtml(invite.title)}</h3><div class="item-meta">From ${escapeHtml(invite.ownerName)} · ${escapeHtml(invite.ownerEmail)}</div></div>
+      <div><span class="pill">Trip invitation · ${invite.role === "viewer" ? "Read only" : "Read and write"}</span><h3>${escapeHtml(invite.title)}</h3><div class="item-meta">From ${escapeHtml(invite.ownerName)} · ${escapeHtml(invite.ownerEmail)}</div></div>
       <button class="btn orange" data-action="accept-invite" data-id="${escapeHtml(invite.id)}">Join trip</button>
     </article>`).join("");
     return `${paintHeader()}
@@ -358,10 +358,11 @@
         <div class="section-title"><h2>Invitations for you</h2></div>
         ${inviteCards || `<div class="empty"><div class="emoji">📬</div><p>No trip invitations right now.</p></div>`}
       ` : `
-        <div class="section-title"><h2>Trips you can edit</h2><span class="hint">Only you and your invited travelers can see these.</span><button class="btn orange small" data-action="new-trip">＋ New trip</button></div>
-        ${state.createForm ? paintCreateForm() : ""}
+        <div class="section-title"><h2>Your shared trips</h2><span class="hint">Only invited travelers can see these.</span>${state.session?.googleLinked ? `<button class="btn orange small" data-action="new-trip">＋ New trip</button>` : ""}</div>
+        ${state.createForm && state.session?.googleLinked ? paintCreateForm() : ""}
         <div class="trip-grid">${tripCards}</div>
-        ${!state.trips.length && !state.createForm ? `<div class="empty"><div class="emoji">🧳</div><h2>Your first adventure starts here</h2><p>Create a trip or accept an invitation to get planning.</p><button class="btn" data-action="new-trip">Create a trip</button></div>` : ""}
+        ${!state.trips.length && !state.createForm && state.session?.googleLinked ? `<div class="empty"><div class="emoji">🧳</div><h2>Your first adventure starts here</h2><p>Create a trip or accept an invitation to get planning.</p><button class="btn" data-action="new-trip">Create a trip</button></div>` : ""}
+        ${!state.session?.googleLinked ? `<div class="empty"><div class="emoji">🔐</div><h2>Connect Google to share trips</h2><p>Link your Google account above to create trips, accept invitations, and collaborate.</p></div>` : ""}
       `}
       <footer class="footer">Shared trips are visible only to their members.</footer>`;
   }
@@ -393,7 +394,8 @@
 
   function paintItem(item, index) {
     const values = itemFields(item);
-    if (state.editItemId === item.id) {
+    const canEdit = selectedTrip()?.role !== "viewer";
+    if (canEdit && state.editItemId === item.id) {
       return `<form class="card item-edit-form" data-item-id="${escapeHtml(item.id)}">
         <div class="field-grid">
           <label class="field">Item name<input name="name" maxlength="160" required value="${escapeHtml(item.name)}"></label>
@@ -409,8 +411,9 @@
       <div><h3>${index + 1}. ${escapeHtml(item.name)}</h3><div class="pill">${escapeHtml(itemTypeLabel(item.type))}</div>
         <div class="item-meta">${escapeHtml([values.when, values.location, values.note].filter(Boolean).join(" · "))}</div>
       </div>
-      <div><button class="btn ghost small" data-action="edit-item" data-id="${escapeHtml(item.id)}" aria-label="Edit ${escapeHtml(item.name)}">Edit</button>
+      ${canEdit ? `<div><button class="btn ghost small" data-action="edit-item" data-id="${escapeHtml(item.id)}" aria-label="Edit ${escapeHtml(item.name)}">Edit</button>
       <button class="btn danger small" data-action="remove-item" data-id="${escapeHtml(item.id)}" aria-label="Remove ${escapeHtml(item.name)}">×</button></div>
+      ` : ""}
     </article>`;
   }
 
@@ -418,10 +421,10 @@
     const owner = trip.role === "owner";
     const members = (trip.members || []).map(member => `<div class="member-row">
       <span class="avatar">${escapeHtml(initials(member.display_name || member.email))}</span>
-      <div class="member-info"><strong>${escapeHtml(member.display_name || member.email)}</strong><small>${escapeHtml(member.email)} · ${member.role === "owner" ? "Organizer" : "Editor"}</small></div>
+      <div class="member-info"><strong>${escapeHtml(member.display_name || member.email)}</strong><small>${escapeHtml(member.email)} · ${{ owner: "Organizer", editor: "Can edit", viewer: "Read only" }[member.role] || "Member"}</small></div>
       ${owner && member.role !== "owner" ? `<button class="btn danger small" data-action="remove-member" data-id="${escapeHtml(member.uid)}" aria-label="Remove ${escapeHtml(member.email)}">Remove</button>` : ""}
     </div>`).join("");
-    const pending = (trip.pendingInvites || []).map(invite => `<div class="invite-row"><span>${escapeHtml(invite.email)}</span><button class="btn ghost small" data-action="revoke-invite" data-id="${escapeHtml(invite.id)}">Cancel invite</button></div>`).join("");
+    const pending = (trip.pendingInvites || []).map(invite => `<div class="invite-row"><span>${escapeHtml(invite.email)} · ${invite.role === "viewer" ? "Read only" : "Read and write"}</span><button class="btn ghost small" data-action="revoke-invite" data-id="${escapeHtml(invite.id)}">Cancel invite</button></div>`).join("");
     return `<section class="card">
       <div class="section-title" style="margin-top:0"><h2>Travelers</h2><span class="hint">${(trip.members || []).length} of 20</span></div>
       <div class="members">${members}</div>
@@ -430,8 +433,8 @@
         <button class="btn ghost small" data-action="share-trip-link">Share link…</button>
         ${owner ? `<button class="btn small" data-action="create-join-link">Create join link</button><button class="btn danger small" data-action="revoke-join-link">Revoke join link</button>` : ""}
       </div>
-      <div class="item-meta">A join link lets anyone who receives it sign in or create an account and join as an editor. It expires after 30 days; creating another link replaces the old one.</div>
-      ${owner ? `<form id="invite-form" class="invite-form"><input type="text" name="email" placeholder="Email or Trip Planner account name" required aria-label="Email or account name"><button class="btn small" type="submit">Invite</button></form>
+      <div class="item-meta">Invited travelers must sign in with the invited Google account before they can join. Email invitations are sent when email delivery is configured; otherwise they appear in their Tripper invitations.</div>
+      ${owner ? `<form id="invite-form" class="invite-form"><input type="email" name="email" placeholder="theirname@gmail.com" required aria-label="Gmail address"><select name="role" aria-label="Access level"><option value="viewer">Read only</option><option value="editor">Read and write</option></select><button class="btn small" type="submit">Invite</button></form>
         <div class="eyebrow">Waiting for them</div>${pending || `<div class="item-meta" style="margin-top:8px">No pending invitations.</div>`}` : `<div class="privacy"><span>✦</span><span>The organizer can invite or remove travelers.</span></div>`}
     </section>`;
   }
@@ -445,7 +448,7 @@
     const items = (snapshot.objects || []).slice().sort((a, b) => (a.priorityOrder || 0) - (b.priorityOrder || 0));
     return `${paintHeader()}
       <button class="back" data-action="back-trips">← All trips</button>
-      <div class="toolbar"><h1>${escapeHtml(state.editTitle || trip.title)}</h1><span class="pill">${trip.role === "owner" ? "Organizer" : "Collaborator"}</span></div>
+      <div class="toolbar"><h1>${escapeHtml(state.editTitle || trip.title)}</h1><span class="pill">${trip.role === "owner" ? "Organizer" : trip.role === "viewer" ? "Read only" : "Can edit"}</span></div>
       <div id="page-status" class="status">${escapeHtml(state.error)}</div>
       <div class="detail-grid">
         <div>
@@ -453,22 +456,22 @@
             <div class="section-title" style="margin-top:0"><h2>Trip details</h2><span class="hint">Revision ${trip.revision}</span></div>
             <form id="trip-details-form">
               <div class="field-grid">
-                <label class="field full">Trip name<input name="title" maxlength="160" required value="${escapeHtml(state.editTitle)}"></label>
-                <label class="field full">Destination<input name="destination" maxlength="160" required value="${escapeHtml(snapshot.trip.destination || "")}"></label>
-                <label class="field">Start date<input name="startDate" type="date" value="${escapeHtml(snapshot.trip.startDate || "")}"></label>
-                <label class="field">End date<input name="endDate" type="date" value="${escapeHtml(snapshot.trip.endDate || "")}"></label>
+                <label class="field full">Trip name<input name="title" maxlength="160" required value="${escapeHtml(state.editTitle)}" ${trip.role === "viewer" ? "disabled" : ""}></label>
+                <label class="field full">Destination<input name="destination" maxlength="160" required value="${escapeHtml(snapshot.trip.destination || "")}" ${trip.role === "viewer" ? "disabled" : ""}></label>
+                <label class="field">Start date<input name="startDate" type="date" value="${escapeHtml(snapshot.trip.startDate || "")}" ${trip.role === "viewer" ? "disabled" : ""}></label>
+                <label class="field">End date<input name="endDate" type="date" value="${escapeHtml(snapshot.trip.endDate || "")}" ${trip.role === "viewer" ? "disabled" : ""}></label>
               </div>
-              <div class="save-row"><button class="btn" type="submit" ${state.saving ? "disabled" : ""}>${state.saving ? "Saving…" : "Save trip"}</button></div>
+              ${trip.role !== "viewer" ? `<div class="save-row"><button class="btn" type="submit" ${state.saving ? "disabled" : ""}>${state.saving ? "Saving…" : "Save trip"}</button></div>` : ""}
             </form>
           </section>
 
           <div class="section-title"><h2>Plan items</h2><span class="hint">${items.length} on this trip</span></div>
           <div class="itinerary">${items.length ? items.map(paintItem).join("") : `<div class="empty"><div class="emoji">🗺️</div><p>Add a stay, a meal, a journey, or a place to visit.</p></div>`}</div>
-          ${paintAddItemForm()}
+          ${trip.role !== "viewer" ? paintAddItemForm() : ""}
         </div>
         ${paintTeam(trip)}
       </div>
-      <footer class="footer">Edits are shared with every traveler on this trip.</footer>`;
+      <footer class="footer">${trip.role === "viewer" ? "You have read-only access to this trip." : "Edits are shared with every traveler on this trip."}</footer>`;
   }
 
   function paintAddItemForm() {
@@ -743,11 +746,11 @@
     const form = new FormData(event.currentTarget);
     const trip = selectedTrip();
     try {
-      await api(`/trips/${encodeURIComponent(trip.id)}/invites`, {
-        method: "POST", body: JSON.stringify({ email: String(form.get("email") || "").trim() })
+      const invite = await api(`/trips/${encodeURIComponent(trip.id)}/invites`, {
+        method: "POST", body: JSON.stringify({ email: String(form.get("email") || "").trim(), role: String(form.get("role") || "viewer") })
       });
       await refreshSelectedTrip(trip.id);
-      toast("Invitation created. They can accept it after signing in with the invited account.");
+      toast(invite.emailSent ? "Invitation email sent." : "Invitation saved. Email delivery is not configured; it will appear in Tripper after Google sign-in.");
     } catch (error) { setError(error.message); paint(); }
   }
 

@@ -2,6 +2,7 @@ import hashlib
 import asyncio
 import json
 import logging
+import smtplib
 import os
 import re
 import secrets
@@ -9,6 +10,7 @@ import sqlite3
 import time
 import uuid
 import urllib.request
+from email.message import EmailMessage
 from contextlib import contextmanager
 from typing import Annotated
 
@@ -19,7 +21,7 @@ from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
 
 
-APP_VERSION = "0.1.9"
+APP_VERSION = "0.2.0"
 BASE_PATH = "/tripper"
 API_PATH = f"{BASE_PATH}/api/v1"
 WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
@@ -31,6 +33,12 @@ MAX_SNAPSHOT_BYTES = 750_000
 MAX_MEMBERS = 20
 PASSWORD_ITERATIONS = 600_000
 LOKI_PUSH_URL = os.environ.get("LOKI_PUSH_URL", "").strip()
+SMTP_HOST = os.environ.get("SMTP_HOST", "").strip()
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USERNAME = os.environ.get("SMTP_USERNAME", "").strip()
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USERNAME).strip()
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "https://pcapphantom.com").rstrip("/")
 logger = logging.getLogger("tripplanner.access")
 
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -145,7 +153,7 @@ def initialize_database():
             CREATE TABLE IF NOT EXISTS trip_members (
                 trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
                 uid TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
-                role TEXT NOT NULL CHECK(role IN ('owner', 'editor')),
+                role TEXT NOT NULL CHECK(role IN ('owner', 'editor', 'viewer')),
                 PRIMARY KEY(trip_id, uid)
             );
             CREATE INDEX IF NOT EXISTS trip_members_uid_idx ON trip_members(uid);
@@ -154,6 +162,7 @@ def initialize_database():
                 trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
                 invited_email TEXT NOT NULL COLLATE NOCASE,
                 invited_uid TEXT REFERENCES users(uid) ON DELETE CASCADE,
+                role TEXT NOT NULL DEFAULT 'editor' CHECK(role IN ('editor', 'viewer')),
                 created_by_uid TEXT NOT NULL REFERENCES users(uid),
                 created_at INTEGER NOT NULL,
                 status TEXT NOT NULL CHECK(status IN ('pending', 'accepted', 'revoked')),
@@ -184,6 +193,19 @@ def initialize_database():
         invite_columns = {row["name"] for row in db.execute("PRAGMA table_info(trip_invites)")}
         if "invited_uid" not in invite_columns:
             db.execute("ALTER TABLE trip_invites ADD COLUMN invited_uid TEXT REFERENCES users(uid) ON DELETE CASCADE")
+        if "role" not in invite_columns:
+            db.execute("ALTER TABLE trip_invites ADD COLUMN role TEXT NOT NULL DEFAULT 'editor'")
+        member_sql = db.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'trip_members'").fetchone()["sql"]
+        if "'viewer'" not in member_sql:
+            db.execute("ALTER TABLE trip_members RENAME TO trip_members_old")
+            db.execute("""CREATE TABLE trip_members (
+                trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                uid TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK(role IN ('owner', 'editor', 'viewer')),
+                PRIMARY KEY(trip_id, uid))""")
+            db.execute("INSERT INTO trip_members(trip_id, uid, role) SELECT trip_id, uid, role FROM trip_members_old")
+            db.execute("DROP TABLE trip_members_old")
+        db.execute("CREATE INDEX IF NOT EXISTS trip_members_uid_idx ON trip_members(uid)")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_account_name_idx ON users(account_name COLLATE NOCASE) WHERE account_name IS NOT NULL")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_idx ON users(google_sub) WHERE google_sub IS NOT NULL")
         db.execute("UPDATE users SET google_sub = uid WHERE account_name IS NULL AND google_sub IS NULL AND uid NOT LIKE 'local:%'")
@@ -215,6 +237,7 @@ class UpdateTripRequest(BaseModel):
 
 class InviteRequest(BaseModel):
     email: str = Field(min_length=3, max_length=254)
+    role: str = "editor"
 
 
 def token_hash(token: str) -> str:
@@ -247,7 +270,33 @@ def normalize_email(email: str) -> str:
     normalized = email.strip().lower()
     if "@" not in normalized or normalized.startswith("@") or normalized.endswith("@"):
         raise HTTPException(status_code=422, detail="Enter a valid Google account email")
+    if normalized.rsplit("@", 1)[1] not in {"gmail.com", "googlemail.com"}:
+        raise HTTPException(status_code=422, detail="Invitations require a Gmail address")
     return normalized
+
+
+def require_google_account(user: dict):
+    if not user.get("google_sub"):
+        raise HTTPException(status_code=403, detail="Link and sign in with a Google account to share trips")
+
+
+def send_invite_email(email: str, trip_title: str, inviter_name: str, role: str):
+    if not SMTP_HOST or not SMTP_FROM:
+        return False
+    message = EmailMessage()
+    message["Subject"] = f"{inviter_name} invited you to a Trip Planner trip"
+    message["From"] = SMTP_FROM
+    message["To"] = email
+    message.set_content(
+        f"{inviter_name} invited you to {trip_title} as a {'read-only viewer' if role == 'viewer' else 'trip editor'}.\n\n"
+        f"Sign in with Google using {email} to accept: {PUBLIC_BASE_URL}/tripper/\n"
+    )
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as smtp:
+        smtp.starttls()
+        if SMTP_USERNAME:
+            smtp.login(SMTP_USERNAME, SMTP_PASSWORD)
+        smtp.send_message(message)
+    return True
 
 
 def normalize_account_name(account_name: str) -> str:
@@ -299,7 +348,7 @@ def trip_response(db: sqlite3.Connection, trip_id: str, uid: str):
         (trip_id,),
     ).fetchall()
     invites = db.execute(
-        """SELECT id, invited_email, created_at FROM trip_invites
+        """SELECT id, invited_email, role, created_at FROM trip_invites
            WHERE trip_id = ? AND status = 'pending' ORDER BY created_at""",
         (trip_id,),
     ).fetchall() if trip["owner_uid"] == uid else []
@@ -313,7 +362,7 @@ def trip_response(db: sqlite3.Connection, trip_id: str, uid: str):
         "role": trip["role"],
         "members": [dict(member) for member in members],
         "pendingInvites": [
-            {"id": invite["id"], "email": invite["invited_email"], "createdAt": invite["created_at"]}
+            {"id": invite["id"], "email": invite["invited_email"], "role": invite["role"], "createdAt": invite["created_at"]}
             for invite in invites
         ],
     }
@@ -506,6 +555,8 @@ def revoke_session(user: CurrentUser, authorization: Annotated[str, Header()]):
 
 @app.get(f"{API_PATH}/trips")
 def list_trips(user: CurrentUser):
+    if not user.get("google_sub"):
+        return {"trips": []}
     with database() as db:
         rows = db.execute(
             "SELECT trip_id FROM trip_members WHERE uid = ? ORDER BY trip_id",
@@ -516,6 +567,7 @@ def list_trips(user: CurrentUser):
 
 @app.post(f"{API_PATH}/trips")
 def create_trip(request: CreateTripRequest, user: CurrentUser):
+    require_google_account(user)
     if len(request.snapshot.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
         raise HTTPException(status_code=413, detail="Trip is too large to share")
     trip_id = uuid.uuid4().hex
@@ -534,16 +586,19 @@ def create_trip(request: CreateTripRequest, user: CurrentUser):
 
 @app.put(f"{API_PATH}/trips/{{trip_id}}")
 def update_trip(trip_id: str, request: UpdateTripRequest, user: CurrentUser):
+    require_google_account(user)
     if len(request.snapshot.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
         raise HTTPException(status_code=413, detail="Trip is too large to share")
     now = int(time.time() * 1000)
     with database() as db:
         member = db.execute(
-            "SELECT 1 FROM trip_members WHERE trip_id = ? AND uid = ?",
+            "SELECT role FROM trip_members WHERE trip_id = ? AND uid = ?",
             (trip_id, user["uid"]),
         ).fetchone()
         if member is None:
             raise HTTPException(status_code=404, detail="Shared trip not found")
+        if member["role"] == "viewer":
+            raise HTTPException(status_code=403, detail="You have read-only access to this trip")
         updated = db.execute(
             """UPDATE trips SET snapshot = ?, title = ?, revision = revision + 1, updated_at = ?
                WHERE id = ? AND revision = ?""",
@@ -557,34 +612,17 @@ def update_trip(trip_id: str, request: UpdateTripRequest, user: CurrentUser):
 
 @app.post(f"{API_PATH}/trips/{{trip_id}}/invites")
 def create_invite(trip_id: str, request: InviteRequest, user: CurrentUser):
-    identifier = request.email.strip()
-    invited_uid = None
-    if "@" in identifier:
-        identifier = normalize_email(identifier)
-    else:
-        identifier = normalize_account_name(identifier)
+    require_google_account(user)
+    identifier = normalize_email(request.email)
+    role = request.role.strip().lower()
+    if role not in {"viewer", "editor"}:
+        raise HTTPException(status_code=422, detail="Choose read-only or read-and-write access")
     now = int(time.time() * 1000)
     with database() as db:
         require_trip_owner(db, trip_id, user["uid"])
-        if "@" in identifier:
-            recipient = db.execute("SELECT uid FROM users WHERE email = ? COLLATE NOCASE", (identifier,)).fetchone()
-            invited_uid = recipient["uid"] if recipient else None
-            display_identifier = identifier
-        else:
-            recipient = db.execute(
-                "SELECT uid, account_name FROM users WHERE account_name = ? COLLATE NOCASE",
-                (identifier,),
-            ).fetchone()
-            if recipient is None:
-                raise HTTPException(status_code=404, detail="No Trip Planner account has that account name")
-            invited_uid = recipient["uid"]
-            display_identifier = recipient["account_name"]
-        if invited_uid == user["uid"] or ("@" in identifier and identifier == user["email"].lower()):
+        if identifier == user["email"].lower():
             raise HTTPException(status_code=409, detail="You already own this trip")
         existing_member = db.execute(
-            "SELECT 1 FROM trip_members WHERE trip_id = ? AND uid = ?",
-            (trip_id, invited_uid),
-        ).fetchone() if invited_uid else db.execute(
             """SELECT 1 FROM trip_members JOIN users USING(uid)
                WHERE trip_members.trip_id = ? AND lower(users.email) = ?""",
             (trip_id, identifier),
@@ -596,26 +634,35 @@ def create_invite(trip_id: str, request: InviteRequest, user: CurrentUser):
             raise HTTPException(status_code=409, detail=f"A trip can have up to {MAX_MEMBERS} people")
         pending = db.execute(
             """SELECT id FROM trip_invites WHERE trip_id = ? AND status = 'pending'
-               AND ((? IS NOT NULL AND invited_uid = ?) OR (? IS NULL AND invited_email = ?))""",
-            (trip_id, invited_uid, invited_uid, invited_uid, identifier),
+               AND invited_email = ? COLLATE NOCASE""",
+            (trip_id, identifier),
         ).fetchone()
         if pending:
-            return {"id": pending["id"], "email": display_identifier, "status": "pending"}
-        invite_id = uuid.uuid4().hex
-        db.execute(
-            """INSERT INTO trip_invites(id, trip_id, invited_email, invited_uid, created_by_uid, created_at, status)
-               VALUES(?, ?, ?, ?, ?, ?, 'pending')""",
-            (invite_id, trip_id, identifier, invited_uid, user["uid"], now),
-        )
-        return {"id": invite_id, "email": display_identifier, "status": "pending"}
+            db.execute("UPDATE trip_invites SET role = ? WHERE id = ?", (role, pending["id"]))
+            invite_id = pending["id"]
+        else:
+            invite_id = uuid.uuid4().hex
+            db.execute(
+                """INSERT INTO trip_invites(id, trip_id, invited_email, invited_uid, role, created_by_uid, created_at, status)
+                   VALUES(?, ?, ?, NULL, ?, ?, ?, 'pending')""",
+                (invite_id, trip_id, identifier, role, user["uid"], now),
+            )
+        trip = db.execute("SELECT title FROM trips WHERE id = ?", (trip_id,)).fetchone()
+    try:
+        email_sent = send_invite_email(identifier, trip["title"], user["display_name"], role)
+    except Exception:
+        logger.exception("Could not send trip invitation email")
+        email_sent = False
+    return {"id": invite_id, "email": identifier, "role": role, "emailSent": email_sent, "status": "pending"}
 
 
 @app.get(f"{API_PATH}/trips/{{trip_id}}/invites")
 def list_trip_invites(trip_id: str, user: CurrentUser):
+    require_google_account(user)
     with database() as db:
         require_trip_owner(db, trip_id, user["uid"])
         rows = db.execute(
-            """SELECT id, invited_email AS email, created_at AS createdAt
+            """SELECT id, invited_email AS email, role, created_at AS createdAt
                FROM trip_invites WHERE trip_id = ? AND status = 'pending' ORDER BY created_at""",
             (trip_id,),
         ).fetchall()
@@ -624,6 +671,7 @@ def list_trip_invites(trip_id: str, user: CurrentUser):
 
 @app.delete(f"{API_PATH}/trips/{{trip_id}}/invites/{{invite_id}}")
 def revoke_invite(trip_id: str, invite_id: str, user: CurrentUser):
+    require_google_account(user)
     with database() as db:
         require_trip_owner(db, trip_id, user["uid"])
         db.execute(
@@ -635,11 +683,13 @@ def revoke_invite(trip_id: str, invite_id: str, user: CurrentUser):
 
 @app.get(f"{API_PATH}/invites")
 def list_my_invites(user: CurrentUser):
+    if not user.get("google_sub"):
+        return {"invites": []}
     with database() as db:
         rows = db.execute(
             """SELECT trip_invites.id, trip_invites.invited_email AS email,
                       trip_invites.created_at AS createdAt, trips.id AS tripId,
-                      trips.title, users.display_name AS ownerName,
+                      trips.title, trip_invites.role, users.display_name AS ownerName,
                       CASE WHEN users.account_name IS NOT NULL THEN users.account_name ELSE users.email END AS ownerEmail
                FROM trip_invites JOIN trips ON trips.id = trip_invites.trip_id
                JOIN users ON users.uid = trip_invites.created_by_uid
@@ -653,9 +703,10 @@ def list_my_invites(user: CurrentUser):
 
 @app.post(f"{API_PATH}/invites/{{invite_id}}/accept")
 def accept_invite(invite_id: str, user: CurrentUser):
+    require_google_account(user)
     with database() as db:
         invite = db.execute(
-            """SELECT trip_id, invited_email, invited_uid FROM trip_invites
+            """SELECT trip_id, invited_email, invited_uid, role FROM trip_invites
                WHERE id = ? AND status = 'pending'""",
             (invite_id,),
         ).fetchone()
@@ -673,8 +724,8 @@ def accept_invite(invite_id: str, user: CurrentUser):
         if count >= MAX_MEMBERS:
             raise HTTPException(status_code=409, detail="This trip already has the maximum number of people")
         db.execute(
-            "INSERT OR IGNORE INTO trip_members(trip_id, uid, role) VALUES(?, ?, 'editor')",
-            (invite["trip_id"], user["uid"]),
+            "INSERT OR IGNORE INTO trip_members(trip_id, uid, role) VALUES(?, ?, ?)",
+            (invite["trip_id"], user["uid"], invite["role"]),
         )
         db.execute("UPDATE trip_invites SET status = 'accepted' WHERE id = ?", (invite_id,))
         return trip_response(db, invite["trip_id"], user["uid"])
@@ -682,6 +733,7 @@ def accept_invite(invite_id: str, user: CurrentUser):
 
 @app.post(f"{API_PATH}/trips/{{trip_id}}/join-link")
 def create_join_link(trip_id: str, user: CurrentUser):
+    require_google_account(user)
     now = int(time.time() * 1000)
     token = secrets.token_urlsafe(32)
     with database() as db:
@@ -701,6 +753,7 @@ def create_join_link(trip_id: str, user: CurrentUser):
 
 @app.delete(f"{API_PATH}/trips/{{trip_id}}/join-link")
 def revoke_join_link(trip_id: str, user: CurrentUser):
+    require_google_account(user)
     with database() as db:
         require_trip_owner(db, trip_id, user["uid"])
         db.execute("UPDATE trip_join_links SET revoked_at = ? WHERE trip_id = ? AND revoked_at IS NULL", (int(time.time() * 1000), trip_id))
@@ -709,6 +762,7 @@ def revoke_join_link(trip_id: str, user: CurrentUser):
 
 @app.post(f"{API_PATH}/join-links/{{token}}/accept")
 def accept_join_link(token: str, user: CurrentUser):
+    require_google_account(user)
     token_digest = hashlib.sha256(token.encode()).hexdigest()
     now = int(time.time() * 1000)
     with database() as db:
@@ -729,6 +783,7 @@ def accept_join_link(token: str, user: CurrentUser):
 
 @app.delete(f"{API_PATH}/trips/{{trip_id}}/members/{{member_uid}}")
 def remove_member(trip_id: str, member_uid: str, user: CurrentUser):
+    require_google_account(user)
     with database() as db:
         require_trip_owner(db, trip_id, user["uid"])
         if member_uid == user["uid"]:

@@ -46,11 +46,14 @@ class TripCloudSyncManager(
         return remote
     }
 
-    suspend fun invite(localTripId: Long, email: String): CloudTrip {
+    suspend fun invite(localTripId: Long, email: String, role: String = "editor"): CloudTrip {
         val token = requireToken()
         var link = linkStore.get(accountId, localTripId)
-        if (link == null) return shareTrip(localTripId, email)
-        api.invite(token, link.remoteId, email)
+        if (link == null) {
+            shareTrip(localTripId)
+            link = linkStore.get(accountId, localTripId) ?: error("Shared trip could not be loaded")
+        }
+        api.invite(token, link.remoteId, email, role)
         return api.listTrips(token).firstOrNull { it.id == link.remoteId }
             ?: error("Shared trip could not be loaded")
     }
@@ -67,6 +70,7 @@ class TripCloudSyncManager(
     suspend fun syncTripAfterSave(localTripId: Long): CloudTrip? {
         val token = tokenStore.get() ?: return null
         val link = linkStore.get(accountId, localTripId) ?: return null
+        if (link.role == "viewer") error("This trip is read-only for your Google account")
         val editableTrip = repository.getEditableTrip(localTripId) ?: return null
         val cloudToLocalIds = link.objectIds.toMutableMap()
         val localToCloudIds = cloudToLocalIds.entries.associate { it.value to it.key }.toMutableMap()
