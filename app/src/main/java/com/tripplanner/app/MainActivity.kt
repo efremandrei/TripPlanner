@@ -1367,9 +1367,22 @@ private fun TripManagementScreen(
                         val email = inviteEmail.trim()
                         if (email.isBlank()) { inviteStatus = "Enter their Gmail address"; return@TextButton }
                         coroutineScope.launch {
-                            inviteStatus = "Sending invite…"
+                            inviteStatus = "Creating invitation…"
                             runCatching { syncManager.invite(id, email, inviteRole) }
-                                .onSuccess { shareTrip = it; inviteEmail = ""; inviteStatus = "Invitation created. Email delivery depends on the server's email settings." }
+                                .onSuccess { updatedTrip ->
+                                    shareTrip = updatedTrip
+                                    inviteEmail = ""
+                                    val access = if (inviteRole == "viewer") "read-only" else "read and write"
+                                    val inviteUrl = "https://pcapphantom.com/tripper/?trip=${updatedTrip.id}"
+                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_EMAIL, arrayOf(email))
+                                        putExtra(Intent.EXTRA_SUBJECT, "Trip Planner invitation: ${updatedTrip.title}")
+                                        putExtra(Intent.EXTRA_TEXT, "${updatedTrip.title}\nYou have been invited with $access access. Sign in to Tripper using $email, then accept the invitation:\n$inviteUrl")
+                                    }
+                                    context.startActivity(Intent.createChooser(sendIntent, "Send trip invitation"))
+                                    inviteStatus = "Invitation saved. Choose an app to send it."
+                                }
                                 .onFailure { inviteStatus = it.message ?: "Invite could not be sent" }
                         }
                     }) { Text("Invite") }
