@@ -1255,6 +1255,28 @@ private fun TripManagementScreen(
         }, onNew = onNewTrip,
         onImport = { importTripLauncher.launch(arrayOf("application/json", "text/*", "*/*")) },
         onEdit = onEditTrip,
+        onPullFromServer = {
+            val token = tokenStore.get()
+            if (token.isNullOrBlank()) {
+                tripBackupStatus = "Link Google in Settings to pull your server trips"
+            } else {
+                coroutineScope.launch {
+                    tripBackupStatus = "Loading trips saved on the server…"
+                    runCatching { syncManager.syncAll() }
+                        .onSuccess { result ->
+                            cloudTrips = runCatching { collaborationApi.listTrips(token) }.getOrDefault(cloudTrips)
+                            pendingInvites = runCatching { syncManager.pendingInvites() }.getOrDefault(pendingInvites)
+                            TripPlannerWidgetProvider.refresh(context)
+                            tripBackupStatus = when {
+                                result.conflicts > 0 -> "${result.conflicts} shared trip(s) need edit conflict resolution"
+                                result.imported > 0 || result.updated > 0 -> "Pulled ${result.imported} trip(s) and refreshed ${result.updated} from the server"
+                                else -> "Your server trips are already up to date on this phone"
+                            }
+                        }
+                        .onFailure { tripBackupStatus = it.message ?: "Could not load trips from the server" }
+                }
+            }
+        },
         sharedTripIds = remember(trips, cloudTrips) {
             linkStore.links(authSession.accountId).map { it.first }.toSet()
         },

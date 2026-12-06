@@ -212,7 +212,7 @@ internal fun readableDates(start: String, end: String): String {
 internal fun TripBrowser(trips: List<TripEntity>, archived: List<TripEntity>, header: @Composable () -> Unit,
     status: String?, onNew: () -> Unit, onImport: () -> Unit, onEdit: (Long) -> Unit,
     onExport: (Long) -> Unit, onArchive: (TripEntity) -> Unit,
-    sharedTripIds: Set<Long> = emptySet(), onShare: (Long) -> Unit = {}) {
+    sharedTripIds: Set<Long> = emptySet(), onShare: (Long) -> Unit = {}, onPullFromServer: () -> Unit = {}) {
     var showArchive by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     val source = if (showArchive) archived else trips
@@ -229,6 +229,13 @@ internal fun TripBrowser(trips: List<TripEntity>, archived: List<TripEntity>, he
                 Spacer(Modifier.weight(1f))
                 ActionIcon("Import trip", Icons.Outlined.FileDownload, onClick = onImport)
             } }
+            item {
+                OutlinedButton(onClick = onPullFromServer, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(8.dp)) {
+                    Icon(Icons.Outlined.CloudDownload, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Pull saved trips from server")
+                }
+            }
             if (source.isNotEmpty()) item { SearchField(query, { query = it }, "Search trips") }
             status?.let { item { Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium) } }
             if (visible.isEmpty()) item { EmptyState(if (query.isBlank()) "No trips here yet" else "No matching trips",

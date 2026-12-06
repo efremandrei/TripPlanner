@@ -64,8 +64,8 @@ android {
         applicationId = "com.tripplanner.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.2.10"
+        versionCode = 15
+        versionName = "0.2.11"
         ndk { abiFilters += "arm64-v8a" }
 
         manifestPlaceholders["MAPS_API_KEY"] = mapsApiKey
