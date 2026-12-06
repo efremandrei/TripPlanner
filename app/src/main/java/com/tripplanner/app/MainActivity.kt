@@ -60,6 +60,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -395,6 +396,7 @@ private fun TripPlannerApp(
     onStartupReady: () -> Unit = {}
 ) {
     var screen by rememberSaveable { mutableStateOf(initialScreen) }
+    var promptForServerTrips by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
     val preferences = remember { context.getSharedPreferences("trip_planner_ui", 0) }
     var appSkin by rememberSaveable {
@@ -556,7 +558,11 @@ private fun TripPlannerApp(
                                 authRepository = authRepository,
                                 signInWithoutLocalAccount = true
                             ).also { result ->
-                                result.session?.let { authSession = it }
+                                result.session?.let {
+                                    authSession = it
+                                    screen = Screen.TripManagement
+                                    promptForServerTrips = !cloudTokenStore.get().isNullOrBlank()
+                                }
                             }.errorMessage
                         }
                     }
@@ -612,6 +618,8 @@ private fun TripPlannerApp(
                         tokenStore = cloudTokenStore,
                         initialShareTripId = pendingShareTripId,
                         onShareTripHandled = { pendingShareTripId = null },
+                        promptForServerTrips = promptForServerTrips,
+                        onServerTripPromptHandled = { promptForServerTrips = false },
                         onSignOut = ::signOut,
                         onBack = { screen = Screen.MainMenu },
                         onNewTrip = {
@@ -1175,7 +1183,9 @@ private fun TripManagementScreen(
     onEditTrip: (Long) -> Unit,
     tokenStore: TripCloudTokenStore,
     initialShareTripId: Long? = null,
-    onShareTripHandled: () -> Unit = {}
+    onShareTripHandled: () -> Unit = {},
+    promptForServerTrips: Boolean = false,
+    onServerTripPromptHandled: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val database = (context.applicationContext as TripPlannerApplication).database
@@ -1197,6 +1207,10 @@ private fun TripManagementScreen(
     }
     var tripBackupStatus by rememberSaveable { mutableStateOf<String?>(null) }
     var cloudTrips by remember { mutableStateOf<List<CloudTrip>>(emptyList()) }
+    var selectedServerTripIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showServerTripPrompt by rememberSaveable { mutableStateOf(false) }
+    var showServerTripPicker by rememberSaveable { mutableStateOf(false) }
+    var serverTripListLoading by rememberSaveable { mutableStateOf(false) }
     var pendingInvites by remember { mutableStateOf<List<CloudInvite>>(emptyList()) }
     var showPendingInvites by rememberSaveable { mutableStateOf(false) }
     var shareTripId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -1205,6 +1219,25 @@ private fun TripManagementScreen(
     var inviteRole by rememberSaveable { mutableStateOf("viewer") }
     var inviteStatus by remember { mutableStateOf<String?>(null) }
     var pendingTripExportId by rememberSaveable { mutableStateOf<Long?>(null) }
+
+    fun openServerTripPicker() {
+        val token = tokenStore.get()
+        if (token.isNullOrBlank()) {
+            tripBackupStatus = "Link Google in Settings to load trips from the server"
+            return
+        }
+        serverTripListLoading = true
+        coroutineScope.launch {
+            runCatching { collaborationApi.listTrips(token) }
+                .onSuccess { remoteTrips ->
+                    cloudTrips = remoteTrips
+                    selectedServerTripIds = remoteTrips.map { it.id }.toSet()
+                    showServerTripPicker = true
+                }
+                .onFailure { tripBackupStatus = it.message ?: "Could not list trips on the server" }
+            serverTripListLoading = false
+        }
+    }
 
     fun openShareTrip(id: Long) {
         shareTripId = id
@@ -1223,6 +1256,10 @@ private fun TripManagementScreen(
             openShareTrip(id)
             onShareTripHandled()
         }
+    }
+    LaunchedEffect(promptForServerTrips) {
+        if (promptForServerTrips) showServerTripPrompt = true
+        if (promptForServerTrips) onServerTripPromptHandled()
     }
     val exportTripLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -1291,28 +1328,7 @@ private fun TripManagementScreen(
         }, onNew = onNewTrip,
         onImport = { importTripLauncher.launch(arrayOf("application/json", "text/*", "*/*")) },
         onEdit = onEditTrip,
-        onPullFromServer = {
-            val token = tokenStore.get()
-            if (token.isNullOrBlank()) {
-                tripBackupStatus = "Link Google in Settings to pull your server trips"
-            } else {
-                coroutineScope.launch {
-                    tripBackupStatus = "Loading trips saved on the server…"
-                    runCatching { syncManager.syncAll() }
-                        .onSuccess { result ->
-                            cloudTrips = runCatching { collaborationApi.listTrips(token) }.getOrDefault(cloudTrips)
-                            pendingInvites = runCatching { syncManager.pendingInvites() }.getOrDefault(pendingInvites)
-                            TripPlannerWidgetProvider.refresh(context)
-                            tripBackupStatus = when {
-                                result.conflicts > 0 -> "${result.conflicts} shared trip(s) need edit conflict resolution"
-                                result.imported > 0 || result.updated > 0 -> "Pulled ${result.imported} trip(s) and refreshed ${result.updated} from the server"
-                                else -> "Your server trips are already up to date on this phone"
-                            }
-                        }
-                        .onFailure { tripBackupStatus = it.message ?: "Could not load trips from the server" }
-                }
-            }
-        },
+        onPullFromServer = ::openServerTripPicker,
         sharedTripIds = remember(trips, cloudTrips) {
             linkStore.links(authSession.accountId).map { it.first }.toSet()
         },
@@ -1342,6 +1358,10 @@ private fun TripManagementScreen(
                     Text(shareTrip?.title ?: trips.firstOrNull { it.id == shareTripId }?.title.orEmpty())
                     shareTrip?.let { shared ->
                         Text("Saved to the Trip Planner server", color = MaterialTheme.colorScheme.primary)
+                        Text(
+                            "Last saved ${java.text.DateFormat.getDateTimeInstance().format(java.util.Date(shared.updatedAt))} · Serial #${shared.serialNumber}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
                         Text("Create a join link to let anyone you share it with sign in and edit this trip.", style = MaterialTheme.typography.bodySmall)
                         if (shared.role == "owner") {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1458,6 +1478,107 @@ private fun TripManagementScreen(
             }
         )
     }
+    if (showServerTripPrompt) {
+        AlertDialog(
+            onDismissRequest = { showServerTripPrompt = false },
+            title = { Text("Load trips from the server?") },
+            text = { Text("You can choose which saved trips to download to this phone. Nothing is copied until you confirm the selection.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showServerTripPrompt = false
+                    openServerTripPicker()
+                }) { Text("Choose trips") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showServerTripPrompt = false }) { Text("Not now") }
+            }
+        )
+    }
+    if (showServerTripPicker) {
+        val allSelected = cloudTrips.isNotEmpty() && selectedServerTripIds.containsAll(cloudTrips.map { it.id })
+        AlertDialog(
+            onDismissRequest = { showServerTripPicker = false },
+            title = { Text("Download trips") },
+            text = {
+                Column(
+                    modifier = Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            selectedServerTripIds = if (allSelected) emptySet() else cloudTrips.map { it.id }.toSet()
+                        },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = allSelected,
+                            onCheckedChange = { checked ->
+                                selectedServerTripIds = if (checked) cloudTrips.map { it.id }.toSet() else emptySet()
+                            },
+                            enabled = cloudTrips.isNotEmpty()
+                        )
+                        Text("All", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                    HorizontalDivider()
+                    if (cloudTrips.isEmpty()) {
+                        Text("No trips are currently available for this Google account.")
+                    } else {
+                        cloudTrips.forEach { serverTrip ->
+                            val checked = serverTrip.id in selectedServerTripIds
+                            Row(
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    selectedServerTripIds = if (checked) selectedServerTripIds - serverTrip.id
+                                    else selectedServerTripIds + serverTrip.id
+                                },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        selectedServerTripIds = if (isChecked) selectedServerTripIds + serverTrip.id
+                                        else selectedServerTripIds - serverTrip.id
+                                    }
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(serverTrip.title, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        "${if (serverTrip.role == "viewer") "Read only" else "Read and write"} · #${serverTrip.serialNumber}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = selectedServerTripIds.isNotEmpty() && !serverTripListLoading,
+                    onClick = {
+                        val selectedIds = selectedServerTripIds
+                        showServerTripPicker = false
+                        coroutineScope.launch {
+                            tripBackupStatus = "Downloading selected trips…"
+                            runCatching { syncManager.downloadTrips(selectedIds) }
+                                .onSuccess { result ->
+                                    TripPlannerWidgetProvider.refresh(context)
+                                    tripBackupStatus = when {
+                                        result.conflicts > 0 -> "${result.conflicts} selected trip(s) need edit conflict resolution"
+                                        result.imported > 0 || result.updated > 0 -> "Downloaded ${result.imported} trip(s); refreshed ${result.updated}"
+                                        else -> "Selected trips are already up to date on this phone"
+                                    }
+                                }
+                                .onFailure { tripBackupStatus = it.message ?: "Could not download selected trips" }
+                        }
+                    }
+                ) { Text("Download (${selectedServerTripIds.size})") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showServerTripPicker = false }) { Text("Cancel") }
+            }
+        )
+    }
     if (showPendingInvites && pendingInvites.isNotEmpty()) {
         AlertDialog(
             onDismissRequest = { showPendingInvites = false },
@@ -1470,7 +1591,10 @@ private fun TripManagementScreen(
                     }
                     TextButton(onClick = {
                         coroutineScope.launch {
-                            runCatching { syncManager.acceptInvite(invite.id); syncManager.syncAll() }
+                            runCatching {
+                                val accepted = syncManager.acceptInvite(invite.id)
+                                syncManager.downloadTrips(setOf(accepted.id))
+                            }
                                 .onSuccess { pendingInvites = pendingInvites.filterNot { it.id == invite.id }; tripBackupStatus = "Trip invitation accepted" }
                                 .onFailure { tripBackupStatus = it.message ?: "Could not accept invitation" }
                         }

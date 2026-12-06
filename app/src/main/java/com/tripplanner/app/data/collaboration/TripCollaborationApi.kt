@@ -45,7 +45,8 @@ data class CloudTrip(
     val updatedAt: Long,
     val role: String,
     val members: List<CloudMember>,
-    val pendingInvites: List<CloudInvite>
+    val pendingInvites: List<CloudInvite>,
+    val serialNumber: String = revision.toString(16).uppercase()
 )
 
 class TripCollaborationApiException(
@@ -99,7 +100,9 @@ class TripCollaborationApi {
     ): CloudTrip = withContext(Dispatchers.IO) {
         parseTrip(request(
             "PUT", "/api/v1/trips/${tripId.urlPathPart()}", token,
-            JSONObject().put("revision", revision).put("title", title).put("snapshot", snapshot)
+            JSONObject().put("revision", revision)
+                .put("serial_number", (revision + 1).toString(16).uppercase())
+                .put("title", title).put("snapshot", snapshot)
         ))
     }
 
@@ -216,7 +219,8 @@ class TripCollaborationApi {
             updatedAt = json.getLong("updatedAt"),
             role = json.getString("role"),
             members = members,
-            pendingInvites = pending
+            pendingInvites = pending,
+            serialNumber = json.optString("serialNumber", json.getLong("revision").toString(16).uppercase())
         )
     }
 

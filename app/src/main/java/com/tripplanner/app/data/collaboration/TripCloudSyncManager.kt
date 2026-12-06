@@ -107,13 +107,25 @@ class TripCloudSyncManager(
 
     suspend fun syncAll(): CloudSyncResult {
         val token = tokenStore.get() ?: return CloudSyncResult()
+        return syncTrips(api.listTrips(token), includeUnlinked = false)
+    }
+
+    suspend fun downloadTrips(remoteTripIds: Set<String>): CloudSyncResult {
+        if (remoteTripIds.isEmpty()) return CloudSyncResult()
+        val token = requireToken()
+        val selectedTrips = api.listTrips(token).filter { it.id in remoteTripIds }
+        if (selectedTrips.size != remoteTripIds.size) error("One or more selected trips are no longer available")
+        return syncTrips(selectedTrips, includeUnlinked = true)
+    }
+
+    private suspend fun syncTrips(remoteTrips: List<CloudTrip>, includeUnlinked: Boolean): CloudSyncResult {
         var imported = 0
         var updated = 0
         var conflicts = 0
-        val remoteTrips = api.listTrips(token)
         for (remote in remoteTrips) {
             val localTripId = linkStore.findLocalTripId(accountId, remote.id)
             if (localTripId == null) {
+                if (!includeUnlinked) continue
                 val result = backupRepository.applySharedTripSnapshot(
                     snapshot = remote.snapshot,
                     existingTripId = null,

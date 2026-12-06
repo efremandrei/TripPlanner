@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
 
 
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 BASE_PATH = "/tripper"
 API_PATH = f"{BASE_PATH}/api/v1"
 WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
@@ -156,6 +156,16 @@ def initialize_database():
                 role TEXT NOT NULL CHECK(role IN ('owner', 'editor', 'viewer')),
                 PRIMARY KEY(trip_id, uid)
             );
+            CREATE TABLE IF NOT EXISTS trip_actions (
+                id TEXT PRIMARY KEY,
+                trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                serial_number TEXT NOT NULL,
+                serial_value INTEGER NOT NULL,
+                action_type TEXT NOT NULL,
+                actor_uid TEXT NOT NULL REFERENCES users(uid),
+                created_at INTEGER NOT NULL,
+                UNIQUE(trip_id, serial_value)
+            );
             CREATE INDEX IF NOT EXISTS trip_members_uid_idx ON trip_members(uid);
             CREATE TABLE IF NOT EXISTS trip_invites (
                 id TEXT PRIMARY KEY,
@@ -206,6 +216,12 @@ def initialize_database():
             db.execute("INSERT INTO trip_members(trip_id, uid, role) SELECT trip_id, uid, role FROM trip_members_old")
             db.execute("DROP TABLE trip_members_old")
         db.execute("CREATE INDEX IF NOT EXISTS trip_members_uid_idx ON trip_members(uid)")
+        db.execute("CREATE INDEX IF NOT EXISTS trip_actions_trip_idx ON trip_actions(trip_id, serial_value)")
+        db.execute(
+            """INSERT OR IGNORE INTO trip_actions(id, trip_id, serial_number, serial_value, action_type, actor_uid, created_at)
+               SELECT lower(hex(randomblob(16))), id, upper(printf('%X', revision)), revision,
+                      'existing_state', owner_uid, updated_at FROM trips"""
+        )
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_account_name_idx ON users(account_name COLLATE NOCASE) WHERE account_name IS NOT NULL")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub_idx ON users(google_sub) WHERE google_sub IS NOT NULL")
         db.execute("UPDATE users SET google_sub = uid WHERE account_name IS NULL AND google_sub IS NULL AND uid NOT LIKE 'local:%'")
@@ -232,6 +248,7 @@ class CreateTripRequest(BaseModel):
 class UpdateTripRequest(BaseModel):
     snapshot: str = Field(min_length=2, max_length=MAX_SNAPSHOT_BYTES)
     revision: int = Field(ge=1)
+    serial_number: str = Field(min_length=1, max_length=16)
     title: str = Field(min_length=1, max_length=160)
 
 
@@ -358,6 +375,7 @@ def trip_response(db: sqlite3.Connection, trip_id: str, uid: str):
         "title": trip["title"],
         "snapshot": trip["snapshot"],
         "revision": trip["revision"],
+        "serialNumber": format(trip["revision"], "X"),
         "updatedAt": trip["updated_at"],
         "role": trip["role"],
         "members": [dict(member) for member in members],
@@ -431,7 +449,13 @@ def create_session(request: GoogleSessionRequest):
         ).fetchone()
         if email_owner:
             if email_owner["account_name"]:
-                raise HTTPException(status_code=409, detail="Sign in to your Tripper account, then link this Google account from the account panel")
+                if email_owner["google_sub"] and email_owner["google_sub"] != google_sub:
+                    raise HTTPException(status_code=409, detail="This email is already connected to a different Google identity")
+                db.execute(
+                    "UPDATE users SET google_sub = ?, display_name = ? WHERE uid = ?",
+                    (google_sub, display_name, email_owner["uid"]),
+                )
+                return issue_session(db, email_owner["uid"], now)
             if email_owner["google_sub"] and email_owner["google_sub"] != google_sub:
                 raise HTTPException(status_code=409, detail="This Google email is already connected to a different Google identity")
             uid = email_owner["uid"]
@@ -578,6 +602,10 @@ def create_trip(request: CreateTripRequest, user: CurrentUser):
             (trip_id, user["uid"], request.title.strip(), request.snapshot, now),
         )
         db.execute(
+            "INSERT INTO trip_actions(id, trip_id, serial_number, serial_value, action_type, actor_uid, created_at) VALUES(?, ?, '1', 1, 'trip_created', ?, ?)",
+            (uuid.uuid4().hex, trip_id, user["uid"], now),
+        )
+        db.execute(
             "INSERT INTO trip_members(trip_id, uid, role) VALUES(?, ?, 'owner')",
             (trip_id, user["uid"]),
         )
@@ -589,6 +617,11 @@ def update_trip(trip_id: str, request: UpdateTripRequest, user: CurrentUser):
     require_google_account(user)
     if len(request.snapshot.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
         raise HTTPException(status_code=413, detail="Trip is too large to share")
+    if not re.fullmatch(r"[0-9a-fA-F]+", request.serial_number):
+        raise HTTPException(status_code=422, detail="Action serial number must be hexadecimal")
+    serial_value = int(request.serial_number, 16)
+    if serial_value != request.revision + 1:
+        raise HTTPException(status_code=422, detail="Action serial number must increase by exactly one")
     now = int(time.time() * 1000)
     with database() as db:
         member = db.execute(
@@ -600,13 +633,18 @@ def update_trip(trip_id: str, request: UpdateTripRequest, user: CurrentUser):
         if member["role"] == "viewer":
             raise HTTPException(status_code=403, detail="You have read-only access to this trip")
         updated = db.execute(
-            """UPDATE trips SET snapshot = ?, title = ?, revision = revision + 1, updated_at = ?
+            """UPDATE trips SET snapshot = ?, title = ?, revision = ?, updated_at = ?
                WHERE id = ? AND revision = ?""",
-            (request.snapshot, request.title.strip(), now, trip_id, request.revision),
+            (request.snapshot, request.title.strip(), serial_value, now, trip_id, request.revision),
         )
         if updated.rowcount != 1:
             current = trip_response(db, trip_id, user["uid"])
             raise HTTPException(status_code=409, detail={"message": "A newer shared edit exists", "trip": current})
+        db.execute(
+            """INSERT INTO trip_actions(id, trip_id, serial_number, serial_value, action_type, actor_uid, created_at)
+               VALUES(?, ?, ?, ?, 'trip_saved', ?, ?)""",
+            (uuid.uuid4().hex, trip_id, format(serial_value, "X"), serial_value, user["uid"], now),
+        )
         return trip_response(db, trip_id, user["uid"])
 
 
