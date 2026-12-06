@@ -91,17 +91,23 @@ class TripCloudSyncManager(
                 title = editableTrip.trip.title,
                 snapshot = snapshot
             )
+            updated
+        } catch (error: TripCollaborationApiException) {
+            if (error.statusCode == 409) {
+                linkStore.save(accountId, localTripId, link.copy(objectIds = cloudToLocalIds, pendingConflict = true))
+                val remote = error.conflictTrip ?: api.listTrips(token).firstOrNull { it.id == link.remoteId }
+                    ?: throw error
+                return resolveOlderCounter(localTripId, link, remote)
+            }
+            linkStore.save(accountId, localTripId, link.copy(objectIds = cloudToLocalIds, pendingConflict = true))
+            throw error
+        }
+        .also { updated ->
             linkStore.save(
                 accountId,
                 localTripId,
                 link.copy(revision = updated.revision, role = updated.role, objectIds = cloudToLocalIds, pendingConflict = false)
             )
-            updated
-        } catch (error: TripCollaborationApiException) {
-            if (error.statusCode == 409) {
-                linkStore.save(accountId, localTripId, link.copy(objectIds = cloudToLocalIds, pendingConflict = true))
-            }
-            throw error
         }
     }
 
@@ -140,21 +146,14 @@ class TripCloudSyncManager(
                 continue
             }
             val link = linkStore.get(accountId, localTripId) ?: continue
-            if (remote.revision <= link.revision) continue
             if (link.pendingConflict) {
-                conflicts++
+                runCatching { resolveOlderCounter(localTripId, link, remote) }
+                    .onSuccess { updated++ }
+                    .onFailure { conflicts++ }
                 continue
             }
-            val result = backupRepository.applySharedTripSnapshot(
-                snapshot = remote.snapshot,
-                existingTripId = localTripId,
-                localObjectIdsByCloudId = link.objectIds
-            )
-            linkStore.save(
-                accountId,
-                localTripId,
-                link.copy(revision = remote.revision, role = remote.role, objectIds = result.objectIds)
-            )
+            if (remote.revision == link.revision) continue
+            applyRemoteSnapshot(localTripId, remote, link)
             updated++
         }
         return CloudSyncResult(imported, updated, conflicts)
@@ -202,6 +201,63 @@ class TripCloudSyncManager(
             link.copy(revision = remote.revision, role = remote.role, objectIds = result.objectIds, pendingConflict = false)
         )
         return remote
+    }
+
+    /**
+     * A local save made from a lower serial wins a conflict. The winning snapshot is copied
+     * to both sides, while any server write still advances from the server's current serial.
+     */
+    private suspend fun resolveOlderCounter(
+        localTripId: Long,
+        link: LocalTripCloudLink,
+        remote: CloudTrip,
+        attemptsLeft: Int = 3
+    ): CloudTrip {
+        if (remote.revision < link.revision) {
+            applyRemoteSnapshot(localTripId, remote, link)
+            return remote
+        }
+        if (attemptsLeft <= 0) error("Trip changed repeatedly while resolving the older-counter conflict")
+
+        val editableTrip = repository.getEditableTrip(localTripId) ?: error("Trip could not be found")
+        val cloudToLocalIds = link.objectIds.toMutableMap()
+        val localToCloudIds = cloudToLocalIds.entries.associate { it.value to it.key }.toMutableMap()
+        editableTrip.objects.forEach { item ->
+            if (item.id !in localToCloudIds) {
+                val cloudId = UUID.randomUUID().toString()
+                localToCloudIds[item.id] = cloudId
+                cloudToLocalIds[cloudId] = item.id
+            }
+        }
+        val snapshot = backupRepository.buildSharedTripSnapshot(localTripId, localToCloudIds)
+            ?: error("Trip could not be found")
+        val updated = try {
+            api.updateTrip(tokenStore.get() ?: error("Google session expired"), link.remoteId, remote.revision, editableTrip.trip.title, snapshot)
+        } catch (error: TripCollaborationApiException) {
+            if (error.statusCode != 409) throw error
+            val latest = error.conflictTrip ?: api.listTrips(requireToken()).firstOrNull { it.id == link.remoteId }
+                ?: throw error
+            return resolveOlderCounter(localTripId, link, latest, attemptsLeft - 1)
+        }
+        linkStore.save(
+            accountId,
+            localTripId,
+            link.copy(revision = updated.revision, role = updated.role, objectIds = cloudToLocalIds, pendingConflict = false)
+        )
+        return updated
+    }
+
+    private suspend fun applyRemoteSnapshot(localTripId: Long, remote: CloudTrip, link: LocalTripCloudLink) {
+        val result = backupRepository.applySharedTripSnapshot(
+            snapshot = remote.snapshot,
+            existingTripId = localTripId,
+            localObjectIdsByCloudId = link.objectIds
+        )
+        linkStore.save(
+            accountId,
+            localTripId,
+            link.copy(revision = remote.revision, role = remote.role, objectIds = result.objectIds, pendingConflict = false)
+        )
     }
 
     suspend fun pendingInvites(): List<CloudInvite> = api.listInvites(requireToken())
