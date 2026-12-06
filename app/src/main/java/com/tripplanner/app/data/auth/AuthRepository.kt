@@ -42,9 +42,38 @@ class AuthRepository(context: Context) {
         return AuthSession(
             accountId = accountId,
             displayName = displayName,
-            provider = AuthProvider.LOCAL,
+            provider = provider,
             linkedGoogleAccountId = linkedGoogleAccountId,
             linkedGoogleDisplayName = linkedGoogleDisplayName
+        )
+    }
+
+    fun signInWithGoogle(accountId: String, displayName: String): AuthOperationResult {
+        val googleEmail = accountId.trim().lowercase(Locale.US)
+        if (googleEmail.isBlank()) {
+            return AuthOperationResult(errorMessage = "Google account did not include an email")
+        }
+        val existingLocalAccount = preferences.all.entries.firstOrNull { (key, value) ->
+            key.startsWith("local.") && key.endsWith(".googleAccount") &&
+                value?.toString()?.equals(googleEmail, ignoreCase = true) == true
+        }?.key?.removePrefix("local.")?.removeSuffix(".googleAccount")
+        val selectedAccountId = existingLocalAccount ?: "google:$googleEmail"
+        val selectedDisplayName = displayName.ifBlank { googleEmail }
+        preferences.edit()
+            .putString(googleAccountKey(selectedAccountId), googleEmail)
+            .putString(googleDisplayNameKey(selectedAccountId), selectedDisplayName)
+            .putString(KEY_SESSION_ACCOUNT_ID, selectedAccountId)
+            .putString(KEY_SESSION_DISPLAY_NAME, selectedDisplayName)
+            .putString(KEY_SESSION_PROVIDER, AuthProvider.GOOGLE.name)
+            .apply()
+        return AuthOperationResult(
+            session = AuthSession(
+                accountId = selectedAccountId,
+                displayName = selectedDisplayName,
+                provider = AuthProvider.GOOGLE,
+                linkedGoogleAccountId = googleEmail,
+                linkedGoogleDisplayName = selectedDisplayName
+            )
         )
     }
 

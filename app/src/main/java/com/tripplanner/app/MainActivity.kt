@@ -264,12 +264,14 @@ private enum class TripEditorPage {
 
 private suspend fun linkGoogleAccount(
     activity: Activity,
-    authRepository: AuthRepository
+    authRepository: AuthRepository,
+    signInWithoutLocalAccount: Boolean = false
 ): AuthOperationResult {
+    val action = if (signInWithoutLocalAccount) "sign in" else "link Google"
     val webClientId = BuildConfig.GOOGLE_WEB_CLIENT_ID.trim()
     if (webClientId.isBlank()) {
         return AuthOperationResult(
-            errorMessage = "Google linking is not configured in this APK. Rebuild with GOOGLE_WEB_CLIENT_ID."
+            errorMessage = "Google sign-in is not configured in this APK. Rebuild with GOOGLE_WEB_CLIENT_ID."
         )
     }
 
@@ -286,7 +288,8 @@ private suspend fun linkGoogleAccount(
             credentialManager = credentialManager,
             activity = activity,
             request = signInRequest,
-            authRepository = authRepository
+            authRepository = authRepository,
+            signInWithoutLocalAccount = signInWithoutLocalAccount
         )
     } catch (_: NoCredentialException) {
         try {
@@ -294,15 +297,16 @@ private suspend fun linkGoogleAccount(
                 credentialManager = credentialManager,
                 activity = activity,
                 request = createGoogleAccountChooserRequest(webClientId),
-                authRepository = authRepository
+                authRepository = authRepository,
+                signInWithoutLocalAccount = signInWithoutLocalAccount
             )
         } catch (_: NoCredentialException) {
             AuthOperationResult(errorMessage = "No Google account is available on this device")
         } catch (error: GetCredentialException) {
-            AuthOperationResult(errorMessage = error.message ?: "Google linking was cancelled or unavailable")
+            AuthOperationResult(errorMessage = error.message ?: "Google $action was cancelled or unavailable")
         }
     } catch (error: GetCredentialException) {
-        AuthOperationResult(errorMessage = error.message ?: "Google linking was cancelled or unavailable")
+        AuthOperationResult(errorMessage = error.message ?: "Google $action was cancelled or unavailable")
     }
 }
 
@@ -322,7 +326,8 @@ private suspend fun requestGoogleCredential(
     credentialManager: CredentialManager,
     activity: Activity,
     request: GetCredentialRequest,
-    authRepository: AuthRepository
+    authRepository: AuthRepository,
+    signInWithoutLocalAccount: Boolean
 ): AuthOperationResult {
     val result = credentialManager.getCredential(
         request = request,
@@ -338,26 +343,28 @@ private suspend fun requestGoogleCredential(
 
     return try {
         val googleCredential = GoogleIdTokenCredential.createFrom(credential.data)
-        val linked = authRepository.linkGoogleAccount(
-            accountId = googleCredential.id,
-            displayName = googleCredential.displayName ?: googleCredential.id
-        )
+        val googleDisplayName = googleCredential.displayName ?: googleCredential.id
+        val authResult = if (signInWithoutLocalAccount) {
+            authRepository.signInWithGoogle(googleCredential.id, googleDisplayName)
+        } else {
+            authRepository.linkGoogleAccount(googleCredential.id, googleDisplayName)
+        }
         val googleIdToken = googleCredential.idToken
-        if (linked.session == null || googleIdToken.isBlank()) return linked
+        if (authResult.session == null || googleIdToken.isBlank()) return authResult
         runCatching {
             val cloudSession = TripCollaborationApi().createSession(googleIdToken)
             TripCloudTokenStore(activity.applicationContext).save(cloudSession.token)
         }.fold(
             onSuccess = {
                 AuthOperationResult(
-                    session = linked.session,
-                    errorMessage = "Google account linked; trip sharing is ready"
+                    session = authResult.session,
+                    errorMessage = if (signInWithoutLocalAccount) "Signed in with Google; trip sharing is ready" else "Google account linked; trip sharing is ready"
                 )
             },
             onFailure = { error ->
                 AuthOperationResult(
-                    session = linked.session,
-                    errorMessage = "Google account linked; trip sharing could not connect: ${error.message ?: "service unavailable"}"
+                    session = authResult.session,
+                    errorMessage = "Signed in with Google, but trip sharing could not connect: ${error.message ?: "service unavailable"}"
                 )
             }
         )
@@ -538,6 +545,20 @@ private fun TripPlannerApp(
                         ).also { result ->
                             result.session?.let { authSession = it }
                         }.errorMessage
+                    },
+                    onGoogleSignIn = {
+                        val hostActivity = activity
+                        if (hostActivity == null) {
+                            "Google sign-in needs an active activity"
+                        } else {
+                            linkGoogleAccount(
+                                activity = hostActivity,
+                                authRepository = authRepository,
+                                signInWithoutLocalAccount = true
+                            ).also { result ->
+                                result.session?.let { authSession = it }
+                            }.errorMessage
+                        }
                     }
                 )
             } else {
@@ -798,18 +819,15 @@ private fun AuthScreen(
     onAppSkinChange: (AppSkin) -> Unit,
     onAbout: () -> Unit,
     onLocalSignIn: (String, String) -> String?,
-    onCreateAccount: (String, String) -> String?
+    onCreateAccount: (String, String) -> String?,
+    onGoogleSignIn: suspend () -> String?
 ) {
     var authMode by rememberSaveable { mutableStateOf(AuthMode.LocalLogin) }
     var accountName by rememberSaveable { mutableStateOf("") }
     var password by rememberSaveable { mutableStateOf("") }
     var authStatus by rememberSaveable { mutableStateOf<String?>(null) }
     val isGoogleSignInConfigured = BuildConfig.GOOGLE_WEB_CLIENT_ID.isNotBlank()
-    val googleSignInSubtitle = if (isGoogleSignInConfigured) {
-        "Link Google after local login for online planning"
-    } else {
-        "Google linking is unavailable in this build"
-    }
+    val coroutineScope = rememberCoroutineScope()
 
     Scaffold { innerPadding ->
         Column(
@@ -840,17 +858,35 @@ private fun AuthScreen(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
-                        text = "Google account optional",
+                        text = "Sign in with Google",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = googleSignInSubtitle,
+                        text = if (isGoogleSignInConfigured) {
+                            "No separate local account needed. Your first Google sign-in creates your profile and connects trip sharing."
+                        } else {
+                            "Google sign-in is unavailable in this build"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
+            Button(
+                modifier = Modifier.fillMaxWidth().height(54.dp),
+                enabled = isGoogleSignInConfigured,
+                onClick = {
+                    authStatus = "Connecting to Google…"
+                    coroutineScope.launch {
+                        authStatus = onGoogleSignIn() ?: "Signed in with Google"
+                    }
+                },
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text("Continue with Google")
+            }
+            Text("Or use a local account", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
