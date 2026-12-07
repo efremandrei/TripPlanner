@@ -1,6 +1,7 @@
 package com.tripplanner.app.data.collaboration
 
 import android.util.Base64
+import android.util.Log
 import com.tripplanner.app.BuildConfig
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -59,18 +60,27 @@ class TripCollaborationApi {
     private val baseUrl = BuildConfig.TRIP_API_BASE_URL.trimEnd('/')
 
     suspend fun createSession(googleIdToken: String): CloudSession = withContext(Dispatchers.IO) {
-        val response = request(
-            method = "POST",
-            path = "/api/v1/session",
-            body = JSONObject().put("id_token", googleIdToken)
-        )
-        CloudSession(
-            token = response.getString("token"),
-            uid = response.getString("uid"),
-            email = response.getString("email"),
-            displayName = response.optString("displayName"),
-            expiresAt = response.getLong("expiresAt")
-        )
+        require(googleIdToken.isNotBlank()) { "Google ID token is empty" }
+        Log.i(TAG, "Google session request starting; endpoint=$baseUrl/api/v1/session, idTokenLength=${googleIdToken.length}")
+        try {
+            val response = request(
+                method = "POST",
+                path = "/api/v1/session",
+                body = JSONObject().put("id_token", googleIdToken)
+            )
+            val session = CloudSession(
+                token = response.getString("token"),
+                uid = response.getString("uid"),
+                email = response.getString("email"),
+                displayName = response.optString("displayName"),
+                expiresAt = response.getLong("expiresAt")
+            )
+            Log.i(TAG, "Google session response parsed; tokenPresent=${session.token.isNotBlank()}, uidPresent=${session.uid.isNotBlank()}, emailPresent=${session.email.isNotBlank()}")
+            session
+        } catch (error: Exception) {
+            Log.e(TAG, "Google session request failed: ${error.javaClass.simpleName}: ${error.message}", error)
+            throw error
+        }
     }
 
     suspend fun revokeSession(token: String) = withContext(Dispatchers.IO) {
@@ -176,12 +186,18 @@ class TripCollaborationApi {
                 BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText()
             }.orEmpty()
             val response = runCatching { JSONObject(responseText) }.getOrDefault(JSONObject())
+            if (path == "/api/v1/session") {
+                Log.i(TAG, "Google session HTTP response status=$status")
+            }
             if (status !in 200..299) {
                 val detail = response.opt("detail")
                 val message = when (detail) {
                     is String -> detail
                     is JSONObject -> detail.optString("message", "Request failed")
                     else -> "Request failed ($status)"
+                }
+                if (path == "/api/v1/session") {
+                    Log.w(TAG, "Google session rejected; status=$status, serverDetail=$message")
                 }
                 val conflict = if (status == 409 && detail is JSONObject) {
                     detail.optJSONObject("trip")?.let(::parseTrip)
@@ -226,4 +242,8 @@ class TripCollaborationApi {
 
     private fun String.urlPathPart(): String =
         Base64.encodeToString(toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+
+    private companion object {
+        const val TAG = "TripGoogleAuth"
+    }
 }

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.util.Base64
+import android.util.Log
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -263,6 +264,15 @@ private enum class TripEditorPage {
     ItemEditor
 }
 
+private const val GOOGLE_AUTH_LOG_TAG = "TripGoogleAuth"
+
+private fun maskedGoogleEmail(email: String): String {
+    val parts = email.split('@', limit = 2)
+    if (parts.size != 2) return "<missing-or-invalid>"
+    val local = parts[0]
+    return "${local.take(1)}***@${parts[1]}"
+}
+
 private suspend fun linkGoogleAccount(
     activity: Activity,
     authRepository: AuthRepository,
@@ -270,7 +280,9 @@ private suspend fun linkGoogleAccount(
 ): AuthOperationResult {
     val action = if (signInWithoutLocalAccount) "sign in" else "link Google"
     val webClientId = BuildConfig.GOOGLE_WEB_CLIENT_ID.trim()
+    Log.i(GOOGLE_AUTH_LOG_TAG, "Google $action started; webClientIdConfigured=${webClientId.isNotBlank()}")
     if (webClientId.isBlank()) {
+        Log.e(GOOGLE_AUTH_LOG_TAG, "Google $action stopped: Web OAuth client ID is blank in this APK")
         return AuthOperationResult(
             errorMessage = "Google sign-in is not configured in this APK. Rebuild with GOOGLE_WEB_CLIENT_ID."
         )
@@ -285,6 +297,7 @@ private suspend fun linkGoogleAccount(
         .build()
 
     return try {
+        Log.d(GOOGLE_AUTH_LOG_TAG, "Requesting the Google sign-in credential")
         requestGoogleCredential(
             credentialManager = credentialManager,
             activity = activity,
@@ -293,6 +306,7 @@ private suspend fun linkGoogleAccount(
             signInWithoutLocalAccount = signInWithoutLocalAccount
         )
     } catch (_: NoCredentialException) {
+        Log.w(GOOGLE_AUTH_LOG_TAG, "No previously authorized Google credential; opening account chooser")
         try {
             requestGoogleCredential(
                 credentialManager = credentialManager,
@@ -302,11 +316,14 @@ private suspend fun linkGoogleAccount(
                 signInWithoutLocalAccount = signInWithoutLocalAccount
             )
         } catch (_: NoCredentialException) {
+            Log.w(GOOGLE_AUTH_LOG_TAG, "Google account chooser returned no credential")
             AuthOperationResult(errorMessage = "No Google account is available on this device")
         } catch (error: GetCredentialException) {
+            Log.e(GOOGLE_AUTH_LOG_TAG, "Google account chooser failed (${error.type}): ${error.message}", error)
             AuthOperationResult(errorMessage = error.message ?: "Google $action was cancelled or unavailable")
         }
     } catch (error: GetCredentialException) {
+        Log.e(GOOGLE_AUTH_LOG_TAG, "Google credential request failed (${error.type}): ${error.message}", error)
         AuthOperationResult(errorMessage = error.message ?: "Google $action was cancelled or unavailable")
     }
 }
@@ -330,46 +347,86 @@ private suspend fun requestGoogleCredential(
     authRepository: AuthRepository,
     signInWithoutLocalAccount: Boolean
 ): AuthOperationResult {
+    Log.d(GOOGLE_AUTH_LOG_TAG, "Credential Manager request started")
     val result = credentialManager.getCredential(
         request = request,
         context = activity
     )
     val credential = result.credential
+    Log.d(GOOGLE_AUTH_LOG_TAG, "Credential Manager returned credential type=${credential.type}")
     if (
         credential !is CustomCredential ||
         credential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
     ) {
+        Log.e(GOOGLE_AUTH_LOG_TAG, "Google sign-in stopped: credential is not a Google ID-token credential")
         return AuthOperationResult(errorMessage = "Google returned an unsupported credential")
     }
 
     return try {
         val googleCredential = GoogleIdTokenCredential.createFrom(credential.data)
         val googleDisplayName = googleCredential.displayName ?: googleCredential.id
+        Log.i(
+            GOOGLE_AUTH_LOG_TAG,
+            "Google credential parsed; account=${maskedGoogleEmail(googleCredential.id)}, idTokenPresent=${googleCredential.idToken.isNotBlank()}, idTokenLength=${googleCredential.idToken.length}"
+        )
         val authResult = if (signInWithoutLocalAccount) {
             authRepository.signInWithGoogle(googleCredential.id, googleDisplayName)
         } else {
             authRepository.linkGoogleAccount(googleCredential.id, googleDisplayName)
         }
         val googleIdToken = googleCredential.idToken
-        if (authResult.session == null || googleIdToken.isBlank()) return authResult
-        runCatching {
-            val cloudSession = TripCollaborationApi().createSession(googleIdToken)
-            TripCloudTokenStore(activity.applicationContext).save(cloudSession.token)
-        }.fold(
-            onSuccess = {
-                AuthOperationResult(
-                    session = authResult.session,
-                    errorMessage = if (signInWithoutLocalAccount) "Signed in with Google; trip sharing is ready" else "Google account linked; trip sharing is ready"
+        Log.i(GOOGLE_AUTH_LOG_TAG, "Phone profile step completed; profileSessionCreated=${authResult.session != null}")
+        if (authResult.session == null) {
+            Log.e(GOOGLE_AUTH_LOG_TAG, "Google auth stopped before Tripper request: ${authResult.errorMessage}")
+            return authResult
+        }
+        if (googleIdToken.isBlank()) {
+            Log.e(GOOGLE_AUTH_LOG_TAG, "Google auth stopped: Google ID token is empty")
+            if (signInWithoutLocalAccount) authRepository.signOut()
+            return AuthOperationResult(errorMessage = "Google returned an empty ID token")
+        }
+        val cloudSession = try {
+            TripCollaborationApi().createSession(googleIdToken)
+        } catch (error: Exception) {
+            Log.e(GOOGLE_AUTH_LOG_TAG, "Tripper session creation failed: ${error.javaClass.simpleName}: ${error.message}", error)
+            if (signInWithoutLocalAccount) {
+                authRepository.signOut()
+                TripCloudTokenStore(activity.applicationContext).clear()
+                Log.w(GOOGLE_AUTH_LOG_TAG, "Phone sign-in rejected because Tripper did not validate the Google ID token")
+                return AuthOperationResult(
+                    errorMessage = "Google account was not accepted by Tripper: ${error.message ?: "service unavailable"}"
                 )
-            },
-            onFailure = { error ->
-                AuthOperationResult(
+            } else {
+                return AuthOperationResult(
                     session = authResult.session,
-                    errorMessage = "Signed in with Google, but trip sharing could not connect: ${error.message ?: "service unavailable"}"
+                    errorMessage = "Google account linked on this phone, but Tripper sign-in failed: ${error.message ?: "service unavailable"}"
                 )
             }
+        }
+        val cloudTokenStore = TripCloudTokenStore(activity.applicationContext)
+        try {
+            Log.d(GOOGLE_AUTH_LOG_TAG, "Tripper accepted Google credential; saving encrypted server session token on the phone")
+            cloudTokenStore.save(cloudSession.token)
+        } catch (error: Exception) {
+            Log.e(GOOGLE_AUTH_LOG_TAG, "Tripper authenticated Google credential, but encrypted phone token storage failed: ${error.message}", error)
+            cloudTokenStore.clear()
+            if (signInWithoutLocalAccount) authRepository.signOut()
+            return AuthOperationResult(
+                session = if (signInWithoutLocalAccount) null else authResult.session,
+                errorMessage = "Google was validated by Tripper, but the phone could not save the secure session: ${error.message ?: "storage error"}"
+            )
+        }
+        Log.i(
+            GOOGLE_AUTH_LOG_TAG,
+            "Google sign-in fully accepted; serverSessionSaved=true, serverUidPresent=${cloudSession.uid.isNotBlank()}, expiresInSeconds=${((cloudSession.expiresAt - System.currentTimeMillis()) / 1000).coerceAtLeast(0)}"
         )
-    } catch (_: GoogleIdTokenParsingException) {
+        AuthOperationResult(
+            session = authResult.session,
+            errorMessage = if (signInWithoutLocalAccount) "Signed in with Google; trip sharing is ready" else "Google account linked; trip sharing is ready"
+        )
+    } catch (error: GoogleIdTokenParsingException) {
+        Log.e(GOOGLE_AUTH_LOG_TAG, "Google ID token credential could not be parsed: ${error.message}", error)
+        if (signInWithoutLocalAccount) authRepository.signOut()
         AuthOperationResult(errorMessage = "Google returned an invalid ID token")
     }
 }
@@ -549,21 +606,24 @@ private fun TripPlannerApp(
                         }.errorMessage
                     },
                     onGoogleSignIn = {
+                        Log.i(GOOGLE_AUTH_LOG_TAG, "Google sign-in button pressed")
                         val hostActivity = activity
                         if (hostActivity == null) {
+                            Log.e(GOOGLE_AUTH_LOG_TAG, "Google sign-in stopped: no active Activity is attached")
                             "Google sign-in needs an active activity"
                         } else {
-                            linkGoogleAccount(
+                            val result = linkGoogleAccount(
                                 activity = hostActivity,
                                 authRepository = authRepository,
                                 signInWithoutLocalAccount = true
-                            ).also { result ->
-                                result.session?.let {
-                                    authSession = it
-                                    screen = Screen.TripManagement
-                                    promptForServerTrips = !cloudTokenStore.get().isNullOrBlank()
-                                }
-                            }.errorMessage
+                            )
+                            result.session?.let {
+                                authSession = it
+                                screen = Screen.TripManagement
+                                promptForServerTrips = !cloudTokenStore.get().isNullOrBlank()
+                                Log.i(GOOGLE_AUTH_LOG_TAG, "App accepted Google sign-in; destination=TripManagement, serverTokenPresent=$promptForServerTrips")
+                            } ?: Log.w(GOOGLE_AUTH_LOG_TAG, "App rejected Google sign-in; no authenticated phone session was returned")
+                            result.errorMessage
                         }
                     }
                 )
