@@ -53,7 +53,8 @@ data class CloudTrip(
 class TripCollaborationApiException(
     val statusCode: Int,
     message: String,
-    val conflictTrip: CloudTrip? = null
+    val conflictTrip: CloudTrip? = null,
+    val serverRequestId: String? = null
 ) : Exception(message)
 
 class TripCollaborationApi {
@@ -181,13 +182,14 @@ class TripCollaborationApi {
                 connection.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(body.toString()) }
             }
             val status = connection.responseCode
+            val serverRequestId = connection.getHeaderField("X-Request-ID")
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val responseText = stream?.use { input ->
                 BufferedReader(InputStreamReader(input, Charsets.UTF_8)).readText()
             }.orEmpty()
             val response = runCatching { JSONObject(responseText) }.getOrDefault(JSONObject())
             if (path == "/api/v1/session") {
-                Log.i(TAG, "Google session HTTP response status=$status")
+                Log.i(TAG, "Google session HTTP response status=$status serverRequestId=${serverRequestId ?: "missing"}")
             }
             if (status !in 200..299) {
                 val detail = response.opt("detail")
@@ -197,12 +199,12 @@ class TripCollaborationApi {
                     else -> "Request failed ($status)"
                 }
                 if (path == "/api/v1/session") {
-                    Log.w(TAG, "Google session rejected; status=$status, serverDetail=$message")
+                    Log.w(TAG, "Google session rejected; status=$status, serverRequestId=${serverRequestId ?: "missing"}, serverDetail=$message")
                 }
                 val conflict = if (status == 409 && detail is JSONObject) {
                     detail.optJSONObject("trip")?.let(::parseTrip)
                 } else null
-                throw TripCollaborationApiException(status, message, conflict)
+                throw TripCollaborationApiException(status, message, conflict, serverRequestId)
             }
             return response
         } finally {

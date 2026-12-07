@@ -388,7 +388,12 @@ private suspend fun requestGoogleCredential(
         val cloudSession = try {
             TripCollaborationApi().createSession(googleIdToken)
         } catch (error: Exception) {
-            Log.e(GOOGLE_AUTH_LOG_TAG, "Tripper session creation failed: ${error.javaClass.simpleName}: ${error.message}", error)
+            val apiError = error as? TripCollaborationApiException
+            Log.e(
+                GOOGLE_AUTH_LOG_TAG,
+                "Tripper session creation failed: ${error.javaClass.simpleName}, httpStatus=${apiError?.statusCode ?: "unknown"}, serverRequestId=${apiError?.serverRequestId ?: "missing"}, detail=${error.message}",
+                error
+            )
             if (signInWithoutLocalAccount) {
                 authRepository.signOut()
                 TripCloudTokenStore(activity.applicationContext).clear()

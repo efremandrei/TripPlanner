@@ -1,7 +1,7 @@
 services:
   tripplanner-api:
     build: .
-    image: tripplanner-api:0.3.0
+    image: tripplanner-api:0.3.1
     container_name: tripplanner-api
     restart: unless-stopped
     environment:

@@ -14,14 +14,14 @@ from email.message import EmailMessage
 from contextlib import contextmanager
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2 import id_token
 from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
 
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 BASE_PATH = "/tripper"
 API_PATH = f"{BASE_PATH}/api/v1"
 WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
@@ -79,11 +79,14 @@ def push_access_log(event: dict):
 
 @app.middleware("http")
 async def access_log(request, call_next):
+    request_id = uuid.uuid4().hex[:12]
+    request.state.request_id = request_id
     started = time.perf_counter()
     status = 500
     try:
         response = await call_next(request)
         status = response.status_code
+        response.headers["X-Request-ID"] = request_id
         return response
     finally:
         duration_ms = round((time.perf_counter() - started) * 1000, 3)
@@ -93,6 +96,7 @@ async def access_log(request, call_next):
             client_ip = request.client.host if request.client else ""
         event = {
             "timestamp_ns": time.time_ns(),
+            "request_id": request_id,
             "host": request.headers.get("host", "").split(":", 1)[0],
             "method": request.method,
             "path": route.path if route else "/tripper/{unmatched}",
@@ -404,8 +408,23 @@ def public_config():
     return {"googleClientId": GOOGLE_WEB_CLIENT_ID}
 
 
-def verified_google_identity(request: GoogleSessionRequest):
+def masked_email(email: str) -> str:
+    local, separator, domain = email.partition("@")
+    if not separator:
+        return "<missing-or-invalid>"
+    return f"{local[:1]}***@{domain}"
+
+
+def verified_google_identity(request: GoogleSessionRequest, request_id: str = "unknown"):
+    logger.info(
+        "google_auth request_id=%s event=verification_started id_token_present=%s id_token_length=%s client_id_configured=%s",
+        request_id,
+        bool(request.id_token),
+        len(request.id_token),
+        bool(GOOGLE_WEB_CLIENT_ID),
+    )
     if not GOOGLE_WEB_CLIENT_ID:
+        logger.error("google_auth request_id=%s event=verification_failed reason=server_client_id_missing", request_id)
         raise HTTPException(status_code=503, detail="Trip sharing is not configured on the server")
     try:
         claims = id_token.verify_oauth2_token(
@@ -413,23 +432,52 @@ def verified_google_identity(request: GoogleSessionRequest):
             GoogleRequest(),
             audience=GOOGLE_WEB_CLIENT_ID,
         )
-    except Exception:
+    except Exception as error:
+        safe_error = str(error).replace(request.id_token, "<redacted-id-token>")
+        safe_error = safe_error.replace(GOOGLE_WEB_CLIENT_ID, "<configured-client-id>").replace("\n", " ")[:240]
+        logger.warning(
+            "google_auth request_id=%s event=verification_failed reason=google_token_rejected exception=%s detail=%s",
+            request_id,
+            type(error).__name__,
+            safe_error or "<no-detail>",
+        )
         raise HTTPException(status_code=401, detail="Google sign-in could not be verified")
     if claims.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
+        logger.warning("google_auth request_id=%s event=verification_failed reason=invalid_issuer", request_id)
         raise HTTPException(status_code=401, detail="Google sign-in issuer is invalid")
     if claims.get("email_verified") is not True:
+        logger.warning("google_auth request_id=%s event=verification_failed reason=email_not_verified", request_id)
         raise HTTPException(status_code=403, detail="Use a verified Google account to share trips")
     uid = str(claims.get("sub", "")).strip()
     email = normalize_email(str(claims.get("email", "")))
     display_name = str(claims.get("name") or email).strip()[:120]
     if not uid:
+        logger.warning("google_auth request_id=%s event=verification_failed reason=subject_missing", request_id)
         raise HTTPException(status_code=401, detail="Google sign-in did not include an account ID")
+    logger.info(
+        "google_auth request_id=%s event=identity_verified issuer=%s email=%s email_verified=true subject_present=true",
+        request_id,
+        claims.get("iss"),
+        masked_email(email),
+    )
     return uid, email, display_name
 
 
 @app.post(f"{API_PATH}/session")
-def create_session(request: GoogleSessionRequest):
-    google_sub, email, display_name = verified_google_identity(request)
+def create_session(request: GoogleSessionRequest, http_request: Request):
+    request_id = getattr(http_request.state, "request_id", "unknown")
+    google_sub, email, display_name = verified_google_identity(request, request_id)
+
+    def create_logged_session(db, uid: str, now: int, strategy: str):
+        result = issue_session(db, uid, now)
+        logger.info(
+            "google_auth request_id=%s event=session_issued strategy=%s email=%s response_token_present=%s",
+            request_id,
+            strategy,
+            masked_email(email),
+            bool(result.get("token")),
+        )
+        return result
 
     now = int(time.time())
     with database() as db:
@@ -440,9 +488,14 @@ def create_session(request: GoogleSessionRequest):
                 "SELECT uid FROM users WHERE email = ? COLLATE NOCASE AND uid != ?", (email, uid)
             ).fetchone()
             if email_owner:
+                logger.warning(
+                    "google_auth request_id=%s event=session_rejected reason=email_owned_by_another_account strategy=linked_identity email=%s",
+                    request_id,
+                    masked_email(email),
+                )
                 raise HTTPException(status_code=409, detail="This Google email is already used by another Tripper account")
             db.execute("UPDATE users SET email = ?, display_name = ? WHERE uid = ?", (email, display_name, uid))
-            return issue_session(db, uid, now)
+            return create_logged_session(db, uid, now, "existing_google_identity")
 
         email_owner = db.execute(
             "SELECT uid, account_name, google_sub FROM users WHERE email = ? COLLATE NOCASE", (email,)
@@ -450,17 +503,27 @@ def create_session(request: GoogleSessionRequest):
         if email_owner:
             if email_owner["account_name"]:
                 if email_owner["google_sub"] and email_owner["google_sub"] != google_sub:
+                    logger.warning(
+                        "google_auth request_id=%s event=session_rejected reason=google_identity_mismatch strategy=local_account email=%s",
+                        request_id,
+                        masked_email(email),
+                    )
                     raise HTTPException(status_code=409, detail="This email is already connected to a different Google identity")
                 db.execute(
                     "UPDATE users SET google_sub = ?, display_name = ? WHERE uid = ?",
                     (google_sub, display_name, email_owner["uid"]),
                 )
-                return issue_session(db, email_owner["uid"], now)
+                return create_logged_session(db, email_owner["uid"], now, "linked_existing_local_account")
             if email_owner["google_sub"] and email_owner["google_sub"] != google_sub:
+                logger.warning(
+                    "google_auth request_id=%s event=session_rejected reason=google_identity_mismatch strategy=existing_email email=%s",
+                    request_id,
+                    masked_email(email),
+                )
                 raise HTTPException(status_code=409, detail="This Google email is already connected to a different Google identity")
             uid = email_owner["uid"]
             db.execute("UPDATE users SET google_sub = ?, display_name = ? WHERE uid = ?", (google_sub, display_name, uid))
-            return issue_session(db, uid, now)
+            return create_logged_session(db, uid, now, "existing_email_account")
 
         uid = google_sub
         db.execute(
@@ -468,7 +531,7 @@ def create_session(request: GoogleSessionRequest):
                VALUES(?, ?, ?, ?, ?)""",
             (uid, email, display_name, now, google_sub),
         )
-        return issue_session(db, uid, now)
+        return create_logged_session(db, uid, now, "new_google_account")
 
 
 @app.post(f"{API_PATH}/accounts/link-google")
