@@ -139,6 +139,7 @@
             <div id="google-button" class="gsi-wrap"></div>
             <div id="auth-status" class="status" role="status">${escapeHtml(state.error)}</div>
             <div class="privacy"><span>🔒</span><span>Sharing requires a Google account. Invite a Gmail address and choose whether they can view or edit.</span></div>
+            <a class="btn soft download-build" href="/tripper/download/latest">↓ Download latest Android build</a>
           </section>
         </main>
         <footer class="footer">Trip Planner · Plan together, wherever you go</footer>
@@ -301,6 +302,7 @@
     const name = state.session?.displayName || state.session?.email || "Traveler";
     return `<header class="topbar">
       <a class="brand" href="/tripper/"><img src="/tripper/icon.svg" alt=""><span>Trip Planner</span></a>
+      <a class="btn soft small download-build" href="/tripper/download/latest">↓ Download app</a>
       <div class="account"><span class="avatar">${escapeHtml(initials(name))}</span><span class="account-name">${escapeHtml(name)}</span></div>
       <button class="btn ghost small" data-action="signout">Sign out</button>
     </header>`;

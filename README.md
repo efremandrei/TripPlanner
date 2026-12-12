@@ -50,6 +50,8 @@ The app uses Android Credential Manager for Google sign-in. If `GOOGLE_WEB_CLIEN
 
 The server-hosted website supports account-name/password registration and login at `/tripper/`, alongside verified Google sign-in. Website account names are 3–32 letters, numbers, dots, dashes, or underscores; website passwords must be at least 8 characters. Passwords are stored as salted PBKDF2-HMAC-SHA256 hashes. After creating a local website account, sign in and use the **Connect your phone app** panel to link the same Google account linked in the Android app's Settings. Trip sharing requires a linked/verified Google identity. Owners invite a Gmail address and choose **Read only** or **Read and write**; the recipient must accept while signed in with that exact Google account. Read-only access is enforced by the server on trip updates.
 
+The website includes a **Download latest Android build** link. `/tripper/download/latest` resolves the latest published GitHub release and redirects to its ARM64 APK, so the site link stays current without embedding a version number.
+
 To share a trip, open **⋮ → Share & invite** in Android, or open the trip's **Travelers** panel on the website. The selected trip is saved to the server first. Invite using the person's Gmail address and choose their access. Email delivery is optional and uses `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM` environment settings; without SMTP, the invite is still available in the recipient's Tripper invitations after Google sign-in.
 
 Release builds intentionally remove Google key values unless this is set:

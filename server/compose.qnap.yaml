@@ -3,7 +3,7 @@ services:
     build:
       context: /share/Container/TripPlanner/server
       dockerfile: Dockerfile
-    image: tripplanner-api:0.3.1
+    image: tripplanner-api:0.3.2
     container_name: tripplanner-api
     restart: unless-stopped
     env_file:

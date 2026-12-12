@@ -15,13 +15,14 @@ from contextlib import contextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import RedirectResponse
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2 import id_token
 from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
 
 
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.3.2"
 BASE_PATH = "/tripper"
 API_PATH = f"{BASE_PATH}/api/v1"
 WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
@@ -39,6 +40,7 @@ SMTP_USERNAME = os.environ.get("SMTP_USERNAME", "").strip()
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
 SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USERNAME).strip()
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "https://pcapphantom.com").rstrip("/")
+GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/efremandrei/TripPlanner/releases/latest"
 logger = logging.getLogger("tripplanner.access")
 
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -401,6 +403,33 @@ def require_trip_owner(db: sqlite3.Connection, trip_id: str, uid: str):
 @app.get(f"{BASE_PATH}/healthz")
 def health():
     return {"status": "ok", "app": "tripplanner-collaboration", "version": APP_VERSION}
+
+
+@app.get(f"{BASE_PATH}/download/latest", include_in_schema=False)
+def download_latest_build():
+    request = urllib.request.Request(
+        GITHUB_LATEST_RELEASE_API,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "TripPlanner-website"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            release = json.loads(response.read().decode("utf-8"))
+        assets = release.get("assets", [])
+        apk_assets = [
+            asset for asset in assets
+            if str(asset.get("name", "")).lower().endswith(".apk")
+        ]
+        asset = next(
+            (item for item in apk_assets if "arm64" in str(item.get("name", "")).lower()),
+            apk_assets[0] if apk_assets else None,
+        )
+        download_url = asset.get("browser_download_url", "") if asset else ""
+        if not download_url.startswith("https://github.com/efremandrei/TripPlanner/releases/download/"):
+            raise ValueError("Latest release has no valid APK asset")
+    except Exception as error:
+        logger.warning("latest_build_lookup_failed error_type=%s", type(error).__name__)
+        raise HTTPException(status_code=503, detail="The latest Android download is temporarily unavailable") from error
+    return RedirectResponse(download_url, status_code=302)
 
 
 @app.get(f"{BASE_PATH}/config")

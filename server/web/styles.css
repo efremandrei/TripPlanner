@@ -58,6 +58,7 @@ button { cursor: pointer; }
 .auth-form { display: grid; gap: 14px; }
 .auth-form .btn { width: 100%; margin-top: 2px; }
 .auth-form .hint { color: var(--muted); font-size: .8rem; font-weight: 500; }
+.download-build { display: inline-flex; align-items: center; justify-content: center; gap: 7px; margin-top: 14px; text-decoration: none; }
 .auth-form input { width: 100%; border: 1px solid var(--line); border-radius: 12px; background: #fffefa; color: var(--ink); padding: 12px 13px; }
 .auth-form input:focus { border-color: var(--green); outline: 0; box-shadow: 0 0 0 3px #087f731a; }
 .auth-divider { display: flex; align-items: center; gap: 12px; margin: 12px 0; color: var(--muted); font-size: .85rem; }
