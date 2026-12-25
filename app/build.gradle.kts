@@ -64,8 +64,8 @@ android {
         applicationId = "com.tripplanner.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 20
-        versionName = "0.2.16"
+        versionCode = 21
+        versionName = "3.0.0"
         ndk { abiFilters += "arm64-v8a" }
 
         manifestPlaceholders["MAPS_API_KEY"] = mapsApiKey
@@ -123,6 +123,10 @@ dependencies {
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation("androidx.navigation:navigation-compose:2.8.9")
+    implementation("androidx.work:work-runtime-ktx:2.10.1")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.0")
     implementation(libs.androidx.room.ktx)
     implementation(libs.androidx.room.runtime)
     implementation(libs.google.play.services.maps)

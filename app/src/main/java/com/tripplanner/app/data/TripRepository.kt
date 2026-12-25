@@ -34,6 +34,7 @@ class TripRepository(
         require(draft.name.isNotBlank()) { "Enter an item name" }
         return database.withTransaction {
             val now = System.currentTimeMillis()
+            check(!database.poolItemDao().partOfCloudTrip(draft.id)) { "Edit this item from its shared trip." }
             val itemId = upsertPoolItem(draft.copy(name = draft.name.trim()), now)
             val poolId = ensureGeneralPool(now)
             ensureGeneralMembership(poolId, itemId, now)
@@ -105,7 +106,9 @@ class TripRepository(
             val now = System.currentTimeMillis()
             val existingTrip = database.tripDao().getTrip(tripId)
                 ?: error("Trip #$tripId was not found")
-            val tripTitle = destination.ifBlank { "Untitled trip" }
+            check(ownerAccountId == null || existingTrip.ownerAccountId == null || existingTrip.ownerAccountId == ownerAccountId) { "Trip unavailable" }
+            val tripTitle = if (existingTrip.title != existingTrip.destination && existingTrip.title.isNotBlank())
+                existingTrip.title else destination.ifBlank { "Untitled trip" }
 
             database.tripDao().updateTrip(
                 existingTrip.copy(
@@ -147,6 +150,7 @@ class TripRepository(
         return database.withTransaction {
             val trip = database.tripDao().getTrip(tripId)
                 ?: return@withTransaction null
+            if (ownerAccountId != null && trip.ownerAccountId != null && trip.ownerAccountId != ownerAccountId) return@withTransaction null
             val now = System.currentTimeMillis()
             val tripPoolId = ensureTripPool(
                 tripId = tripId,
@@ -275,6 +279,7 @@ class TripRepository(
         val itemId = if (existingItem == null) {
             database.poolItemDao().insertItem(
                 PoolItemEntity(
+                    accountId = ownerAccountId,
                     type = draftObject.type,
                     name = draftObject.name,
                     createdAtMillis = timestampMillis,

@@ -49,4 +49,23 @@ class TripAgendaTest {
         assertEquals(listOf(1L, 3L), remaining.map { it.id })
         assertTrue(remaining.none { 2L in it.relatedObjectIds })
     }
+
+    @Test fun movingAnOvernightFlightPreservesDuration() {
+        val flight = item(1, 1).copy(type = TripObjectType.TRANSPORTATION, attributes = mapOf(
+            TripObjectAttribute.DEPARTURE_DATE_TIME to "2027-07-02 23:30",
+            TripObjectAttribute.ARRIVAL_DATE_TIME to "2027-07-03 02:00"
+        ))
+        val moved = flight.rescheduled(parseTripDateTime("2027-07-05 23:30"))
+        assertEquals("2027-07-06 02:00", moved.attributes[TripObjectAttribute.ARRIVAL_DATE_TIME])
+        assertEquals(flight.relatedObjectIds, moved.relatedObjectIds)
+    }
+
+    @Test fun movingAStayPreservesCheckout() {
+        val stay = item(1, 2).copy(type = TripObjectType.HOTEL, attributes = mapOf(
+            TripObjectAttribute.CHECK_IN to "2027-07-02 15:00",
+            TripObjectAttribute.CHECK_OUT to "2027-07-06 11:00"
+        ))
+        val moved = stay.rescheduled(parseTripDateTime("2027-07-10 15:00"))
+        assertEquals("2027-07-14 11:00", moved.attributes[TripObjectAttribute.CHECK_OUT])
+    }
 }

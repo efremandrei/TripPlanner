@@ -66,3 +66,20 @@ fun moveTripItem(items: List<TripObjectDraft>, itemId: Long, direction: Int): Li
 fun removeTripItem(items: List<TripObjectDraft>, itemId: Long): List<TripObjectDraft> =
     items.filterNot { it.id == itemId }
         .map { it.copy(relatedObjectIds = it.relatedObjectIds - itemId) }
+
+fun TripObjectDraft.rescheduled(time: LocalDateTime?): TripObjectDraft {
+    if (time == null) return this
+    val (start, end) = when (type) {
+        TripObjectType.HOTEL -> TripObjectAttribute.CHECK_IN to TripObjectAttribute.CHECK_OUT
+        TripObjectType.TRANSPORTATION -> TripObjectAttribute.DEPARTURE_DATE_TIME to TripObjectAttribute.ARRIVAL_DATE_TIME
+        else -> TripObjectAttribute.PLANNED_VISIT_DATE_TIME to null
+    }
+    if (start !in type.attributes) return this
+    val changed = attributes.toMutableMap()
+    changed[start] = formatTripDateTime(time)
+    val old = scheduledDateTime()
+    if (old != null && end != null) parseTripDateTime(changed[end].orEmpty())?.let {
+        changed[end] = formatTripDateTime(it.plus(java.time.Duration.between(old, time)))
+    }
+    return copy(attributes = changed)
+}

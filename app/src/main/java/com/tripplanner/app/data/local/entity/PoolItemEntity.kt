@@ -14,5 +14,6 @@ data class PoolItemEntity(
     @ColumnInfo(name = "created_at_millis")
     val createdAtMillis: Long,
     @ColumnInfo(name = "updated_at_millis")
-    val updatedAtMillis: Long
+    val updatedAtMillis: Long,
+    @ColumnInfo(name = "account_id") val accountId: String? = null
 )

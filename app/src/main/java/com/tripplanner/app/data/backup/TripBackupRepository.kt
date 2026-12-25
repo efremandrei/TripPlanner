@@ -251,7 +251,9 @@ class TripBackupRepository(
                 objects = drafts
             ).tripId
         }
-        val isArchived = tripJson.optBoolean("isArchived", false)
+        val local = requireNotNull(database.tripDao().getTrip(createdTripId))
+        database.tripDao().updateTrip(local.copy(title = tripJson.optString("title").ifBlank { destination }))
+        val isArchived = if (existingTripId != null) local.isArchived else tripJson.optBoolean("isArchived", false)
         if (isArchived) {
             database.tripDao().archiveTrip(createdTripId, System.currentTimeMillis())
         } else {
@@ -1559,6 +1561,7 @@ class TripBackupRepository(
 
         val WHOLE_DATABASE_TABLES = listOf(
             "trips",
+            "trip_sync",
             "google_place_cache",
             "pool_items",
             "item_pools",
@@ -1575,6 +1578,7 @@ class TripBackupRepository(
         val WHOLE_DATABASE_INSERT_ORDER = WHOLE_DATABASE_TABLES
 
         val WHOLE_DATABASE_DELETE_ORDER = listOf(
+            "trip_sync",
             "map_preset_items",
             "map_presets",
             "trip_object_relations",

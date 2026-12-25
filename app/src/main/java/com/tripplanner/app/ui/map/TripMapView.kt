@@ -38,7 +38,8 @@ fun TripMapView(
     modifier: Modifier = Modifier,
     isGoogleApiAllowed: Boolean = true,
     googleApiBlockedReason: String = "Link a Google account to render the live map.",
-    quotaSessionKey: String = "default-map-session"
+    quotaSessionKey: String = "default-map-session",
+    onMarker: ((Long) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val tripObjectsSnapshot = tripObjects.toList()
@@ -99,10 +100,15 @@ fun TripMapView(
                 mapItems.markers.forEach { marker ->
                     googleMap.addMarker(
                         MarkerOptions()
+                            .icon(com.google.android.gms.maps.model.BitmapDescriptorFactory.defaultMarker(marker.hue))
                             .position(marker.position)
                             .title(marker.title)
                             .snippet(marker.subtitle)
-                    )
+                    )?.tag = marker.itemId
+                }
+                googleMap.setOnMarkerClickListener { marker ->
+                    val id = marker.tag as? Long
+                    if (id != null && onMarker != null) { onMarker(id); true } else false
                 }
                 mapItems.routes.forEach { route ->
                     googleMap.addPolyline(
@@ -166,6 +172,7 @@ private fun OfflineMapFallback(
 }
 
 private data class MapMarker(
+    val itemId: Long, val hue: Float,
     val position: LatLng,
     val title: String,
     val subtitle: String
@@ -199,6 +206,14 @@ private fun List<TripObjectDraft>.toMapItems(): TripMapItems {
             departure?.let {
                 markers.add(
                     MapMarker(
+                        itemId = tripObject.id,
+                        hue = when (tripObject.type) {
+                            TripObjectType.HOTEL -> 265f
+                            TripObjectType.FOOD_PLACE -> 345f
+                            TripObjectType.TRANSPORTATION -> 200f
+                            TripObjectType.FREE_ATTRACTION -> 145f
+                            else -> 30f
+                        },
                         position = it,
                         title = "${tripObject.priorityOrder}. ${tripObject.name}",
                         subtitle = "Departure"
@@ -208,6 +223,14 @@ private fun List<TripObjectDraft>.toMapItems(): TripMapItems {
             arrival?.let {
                 markers.add(
                     MapMarker(
+                        itemId = tripObject.id,
+                        hue = when (tripObject.type) {
+                            TripObjectType.HOTEL -> 265f
+                            TripObjectType.FOOD_PLACE -> 345f
+                            TripObjectType.TRANSPORTATION -> 200f
+                            TripObjectType.FREE_ATTRACTION -> 145f
+                            else -> 30f
+                        },
                         position = it,
                         title = "${tripObject.priorityOrder}. ${tripObject.name}",
                         subtitle = "Arrival"
@@ -224,6 +247,14 @@ private fun List<TripObjectDraft>.toMapItems(): TripMapItems {
             )?.let {
                 markers.add(
                     MapMarker(
+                        itemId = tripObject.id,
+                        hue = when (tripObject.type) {
+                            TripObjectType.HOTEL -> 265f
+                            TripObjectType.FOOD_PLACE -> 345f
+                            TripObjectType.TRANSPORTATION -> 200f
+                            TripObjectType.FREE_ATTRACTION -> 145f
+                            else -> 30f
+                        },
                         position = it,
                         title = "${tripObject.priorityOrder}. ${tripObject.name}",
                         subtitle = tripObject.type.displayName

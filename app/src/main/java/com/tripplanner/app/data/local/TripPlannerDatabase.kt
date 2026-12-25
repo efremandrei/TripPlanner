@@ -1,6 +1,7 @@
 package com.tripplanner.app.data.local
 
 import android.content.Context
+import com.tripplanner.app.data.collaboration.*
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -28,6 +29,7 @@ import com.tripplanner.app.data.local.entity.TripObjectRelationEntity
 
 @Database(
     entities = [
+        SyncRecord::class,
         TripEntity::class,
         TripObjectEntity::class,
         TripObjectAttributeEntity::class,
@@ -41,11 +43,12 @@ import com.tripplanner.app.data.local.entity.TripObjectRelationEntity
         PoolItemRelationEntity::class,
         PoolMembershipEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = true
 )
 @TypeConverters(TripPlannerTypeConverters::class)
 abstract class TripPlannerDatabase : RoomDatabase() {
+    abstract fun syncDao(): SyncDao
     abstract fun tripDao(): TripDao
     abstract fun tripObjectDao(): TripObjectDao
     abstract fun googlePlaceCacheDao(): GooglePlaceCacheDao
@@ -262,7 +265,15 @@ abstract class TripPlannerDatabase : RoomDatabase() {
                 "trip-planner.db"
             )
                 .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, object : Migration(4, 5) {
+                    override fun migrate(db: SupportSQLiteDatabase) {
+                        db.execSQL("ALTER TABLE pool_items ADD COLUMN account_id TEXT")
+                        db.execSQL("""UPDATE pool_items SET account_id=(SELECT t.owner_account_id FROM pool_memberships m
+                            JOIN item_pools p ON p.id=m.pool_id JOIN trips t ON p.trip_id=t.id
+                            WHERE m.item_id=pool_items.id AND t.owner_account_id IS NOT NULL LIMIT 1)""")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS trip_sync (account TEXT NOT NULL, localId INTEGER NOT NULL, link TEXT, operation TEXT, checked INTEGER NOT NULL, PRIMARY KEY(account, localId))")
+                    }
+                })
                 .build()
         }
     }

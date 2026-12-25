@@ -1,6 +1,8 @@
 package com.tripplanner.app
 
 import android.content.Intent
+import androidx.navigation.compose.*
+import com.tripplanner.app.data.collaboration.*
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -11,6 +13,8 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -60,20 +64,20 @@ internal fun TripObjectType.icon(): ImageVector = when (this) {
 }
 
 internal fun TripObjectType.tint(): Color = when (this) {
-    TripObjectType.FAMILY_MEMBER -> Color(0xFF7552B8)
-    TripObjectType.HOTEL -> Color(0xFF2F6CB5)
-    TripObjectType.FOOD_PLACE -> Color(0xFFB95F12)
-    TripObjectType.TRANSPORTATION -> Color(0xFF138578)
-    TripObjectType.SHOP -> Color(0xFFA34778)
-    TripObjectType.PAID_ATTRACTION -> Color(0xFF8B6800)
-    TripObjectType.FREE_ATTRACTION -> Color(0xFF287849)
+    TripObjectType.FAMILY_MEMBER -> Color(0xFF2DD4BF)
+    TripObjectType.HOTEL -> Color(0xFFA78BFA)
+    TripObjectType.FOOD_PLACE -> Color(0xFFFB7185)
+    TripObjectType.TRANSPORTATION -> Color(0xFF38BDF8)
+    TripObjectType.SHOP -> Color(0xFFE879F9)
+    TripObjectType.PAID_ATTRACTION -> Color(0xFFFB923C)
+    TripObjectType.FREE_ATTRACTION -> Color(0xFF34D399)
 }
 
 @Composable
 internal fun ItemSymbol(type: TripObjectType) {
-    Box(Modifier.size(40.dp).background(type.tint().copy(alpha = .14f), RoundedCornerShape(8.dp)),
+    Box(Modifier.size(40.dp).background(type.tint().copy(alpha = .85f), RoundedCornerShape(8.dp)),
         contentAlignment = Alignment.Center) {
-        Icon(type.icon(), null, tint = type.tint(), modifier = Modifier.size(22.dp))
+        Icon(type.icon(), null, tint = Color(0xFF14223A), modifier = Modifier.size(22.dp))
     }
 }
 
@@ -100,7 +104,10 @@ internal fun EmptyState(title: String, subtitle: String, icon: ImageVector = Ico
     }
 }
 
-private enum class HubTab(val label: String) { Home("Home"), Library("Saved items"), Account("Settings") }
+private enum class HubTab(val label: String, val icon: ImageVector) {
+    Home("Trips", Icons.Outlined.Luggage), Library("Saved", Icons.Outlined.Bookmarks),
+    Inbox("Inbox", Icons.Outlined.Mail), Account("Settings", Icons.Outlined.Settings)
+}
 
 @Composable
 internal fun PlannerHub(
@@ -109,73 +116,44 @@ internal fun PlannerHub(
     onShareTrip: (Long) -> Unit,
     library: @Composable () -> Unit, account: @Composable ColumnScope.() -> Unit
 ) {
-    var tab by rememberSaveable { mutableStateOf(HubTab.Home) }
-    BackHandler(tab != HubTab.Home) { tab = HubTab.Home }
+    val sync = LocalSync.current ?: return
+    val nav = rememberNavController()
+    val entry by nav.currentBackStackEntryAsState()
+    fun go(tab: HubTab) {
+        nav.navigate(tab.name) {
+            popUpTo(HubTab.Home.name) { saveState = true }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
     Scaffold(topBar = { Column(Modifier.statusBarsPadding().padding(horizontal = 16.dp)) { header() } },
         bottomBar = {
             NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                HubTab.entries.forEach { destination ->
-                    NavigationBarItem(selected = tab == destination, onClick = { tab = destination },
-                        icon = { Icon(when (destination) {
-                            HubTab.Home -> Icons.Outlined.Home
-                            HubTab.Library -> Icons.Outlined.Bookmarks
-                            HubTab.Account -> Icons.Outlined.PersonOutline
-                        }, null) }, label = { Text(destination.label) })
+                HubTab.entries.forEach { tab ->
+                    NavigationBarItem(selected = entry?.destination?.route == tab.name, onClick = { go(tab) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                            indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                        icon = { BadgedBox(badge = {
+                            if (tab == HubTab.Inbox && sync.invites.isNotEmpty()) Badge { Text(sync.invites.size.toString()) }
+                        }) { Icon(tab.icon, null) } }, label = { Text(tab.label) })
                 }
             }
         }) { padding ->
-        AnimatedContent(
-            targetState = tab,
-            transitionSpec = {
-                (fadeIn(tween(180)) + slideInHorizontally(tween(180)) { it / 24 }) togetherWith
-                    (fadeOut(tween(130)) + slideOutHorizontally(tween(130)) { -it / 32 })
-            },
-            label = "planner-tab-transition"
-        ) { selectedTab ->
-        when (selectedTab) {
-            HubTab.Home -> LazyColumn(Modifier.fillMaxSize().padding(padding),
-                contentPadding = PaddingValues(18.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                item { SectionHeading("My trips", trips.size.toString() + " saved trips") }
-                item { HubAction("Plan a trip", "New or existing trip", Icons.Outlined.EditCalendar, onPlan) }
-                item { HorizontalDivider() }
-                item { HubAction("Use a trip", "Itinerary, bookings & map", Icons.Outlined.Explore, onTravel) }
-                item { SectionHeading("Your trips", if (trips.isEmpty()) "Ready when you are" else "Open a trip or edit its plan") }
-                if (trips.isEmpty()) {
-                    item { EmptyState("Your next trip starts here", "Create a trip to keep its itinerary, bookings, and places together.") }
-                } else {
-                    items(trips, key = { "home-trip-${it.id}" }) { trip ->
-                        TripEntry(trip, { onOpenTrip(trip.id) }) {
-                            TextButton(onClick = { onShareTrip(trip.id) },
-                                contentPadding = PaddingValues(horizontal = 8.dp)) {
-                                Icon(Icons.Outlined.Share, null)
-                                Spacer(Modifier.width(4.dp))
-                                Text("Share")
-                            }
-                            ActionIcon("Edit ${trip.title}", Icons.Outlined.Edit) { onEditTrip(trip.id) }
-                        }
-                    }
-                }
+        NavHost(nav, HubTab.Home.name, Modifier.padding(padding)) {
+            composable(HubTab.Home.name) {
+                TripHome(sync, trips, onPlan, onTravel, onOpenTrip, onShareTrip) { go(HubTab.Inbox) }
             }
-            HubTab.Library -> Box(Modifier.fillMaxSize().padding(padding)) { library() }
-            HubTab.Account -> Column(Modifier.fillMaxSize().padding(padding)
-                .verticalScroll(rememberScrollState()).padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp), content = account)
+            composable(HubTab.Library.name) { library() }
+            composable(HubTab.Inbox.name) { InvitationInbox(sync, onOpenTrip) { go(HubTab.Account) } }
+            composable(HubTab.Account.name) {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp), content = account)
+            }
         }
-        }
-    }
-}
-
-@Composable
-private fun HubAction(title: String, subtitle: String, icon: ImageVector, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        Box(Modifier.size(48.dp).background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(8.dp)),
-            contentAlignment = Alignment.Center) { Icon(icon, null, tint = MaterialTheme.colorScheme.primary) }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -212,7 +190,7 @@ internal fun readableDates(start: String, end: String): String {
 internal fun TripBrowser(trips: List<TripEntity>, archived: List<TripEntity>, header: @Composable () -> Unit,
     status: String?, onNew: () -> Unit, onImport: () -> Unit, onEdit: (Long) -> Unit,
     onExport: (Long) -> Unit, onArchive: (TripEntity) -> Unit,
-    sharedTripIds: Set<Long> = emptySet(), onShare: (Long) -> Unit = {}, onPullFromServer: () -> Unit = {}) {
+    viewerIds: Set<Long> = emptySet(), sharedTripIds: Set<Long> = emptySet(), onShare: (Long) -> Unit = {}, onPullFromServer: () -> Unit = {}) {
     var showArchive by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     val source = if (showArchive) archived else trips
@@ -241,9 +219,9 @@ internal fun TripBrowser(trips: List<TripEntity>, archived: List<TripEntity>, he
             if (visible.isEmpty()) item { EmptyState(if (query.isBlank()) "No trips here yet" else "No matching trips",
                 if (showArchive) "Archived trips will appear here." else "Create a trip or import a saved plan.") }
             items(visible, key = { it.id }) { trip ->
-                TripEntry(trip, { onEdit(trip.id) }, isShared = trip.id in sharedTripIds) {
+                TripEntry(trip, { if (trip.id !in viewerIds) onEdit(trip.id) }, isShared = trip.id in sharedTripIds) {
                     var menu by remember { mutableStateOf(false) }
-                    if (!showArchive) {
+                    if (!showArchive && trip.id !in viewerIds) {
                         TextButton(onClick = { onShare(trip.id) },
                             contentPadding = PaddingValues(horizontal = 8.dp)) {
                             Icon(Icons.Outlined.Share, null)
@@ -256,7 +234,7 @@ internal fun TripBrowser(trips: List<TripEntity>, archived: List<TripEntity>, he
                         DropdownMenu(menu, { menu = false }) {
                             DropdownMenuItem(text = { Text("Export trip") }, leadingIcon = { Icon(Icons.Outlined.FileUpload, null) },
                                 onClick = { menu = false; onExport(trip.id) })
-                            if (!showArchive) {
+                            if (!showArchive && trip.id !in viewerIds) {
                                 DropdownMenuItem(text = { Text("Share & invite") }, leadingIcon = { Icon(Icons.Outlined.GroupAdd, null) },
                                     onClick = { menu = false; onShare(trip.id) })
                             }
@@ -372,10 +350,11 @@ internal fun GeneralLibrary(trips: List<TripEntity>, repository: TripRepository)
     var showDiscard by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    val allGeneral by database.poolItemDao().observeGeneralPoolItems().collectAsState(emptyList())
+    val account = LocalSync.current?.engine?.id.orEmpty()
+    val allGeneral by database.poolItemDao().observeGeneralPoolItems(account).collectAsState(emptyList())
     val pool by remember(database, poolTripId) {
         poolTripId?.let { database.poolItemDao().observeTripPoolItems(it) }
-            ?: database.poolItemDao().observeGeneralPoolItems()
+            ?: database.poolItemDao().observeGeneralPoolItems(account)
     }.collectAsState(emptyList())
     BackHandler(editor != null) { if (!isSaving) showDiscard = true }
     if (editor != null) {
@@ -527,7 +506,7 @@ internal fun ExpandableSection(title: String, initiallyExpanded: Boolean = false
 }
 
 @Composable
-internal fun DayAgenda(items: List<TripObjectDraft>, start: String, end: String, onOpen: (TripObjectDraft) -> Unit) {
+internal fun DayAgenda(items: List<TripObjectDraft>, start: String, end: String, onChange: ((List<TripObjectDraft>) -> Unit)? = null, onOpen: (TripObjectDraft) -> Unit) {
     var day by rememberSaveable { mutableStateOf("All") }
     val dates = agendaDates(start, end, items)
     val visible = orderedAgenda(items).filter {
@@ -543,6 +522,7 @@ internal fun DayAgenda(items: List<TripObjectDraft>, start: String, end: String,
             FilterChip(day == "Unscheduled", { day = "Unscheduled" }, { Text("Unscheduled") })
         }
         if (visible.isEmpty()) EmptyState("No stops scheduled", "Your activities for this day will appear here.", Icons.Outlined.CalendarMonth)
+        if (onChange != null) Text("Drag a handle to swap time slots within a day. Tap the calendar to move a stop.", style = MaterialTheme.typography.bodySmall)
         var previousDate: String? = null
         visible.forEach { entry ->
             val dateText = entry.scheduledDateTime()?.toLocalDate()?.format(DateTimeFormatter.ofPattern("EEEE, d MMM")) ?: "Unscheduled"
@@ -563,7 +543,40 @@ internal fun DayAgenda(items: List<TripObjectDraft>, start: String, end: String,
                         Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (onChange != null) key(entry.id) {
+                    var expanded by remember { mutableStateOf(false) }
+                    var offset by remember { mutableFloatStateOf(0f) }
+                    val sameDay = visible.filter { it.scheduledDateTime()?.toLocalDate() == entry.scheduledDateTime()?.toLocalDate() }
+                    Box {
+                        ActionIcon("Move to another day", Icons.Outlined.DateRange) { expanded = true }
+                        DropdownMenu(expanded, { expanded = false }) {
+                            dates.forEach { date ->
+                                DropdownMenuItem(text = { Text(date.toString()) }, onClick = {
+                                    expanded = false
+                                    val time = entry.scheduledDateTime()?.toLocalTime() ?: java.time.LocalTime.of(9, 0)
+                                    onChange(items.map { if (it.id == entry.id) it.rescheduled(date.atTime(time)) else it })
+                                })
+                            }
+                            if (dates.isEmpty()) DropdownMenuItem(text = { Text("Set trip dates first") }, onClick = { expanded = false })
+                        }
+                    }
+                    if (sameDay.size > 1) Icon(Icons.Outlined.DragHandle, "Drag to swap time slots",
+                        Modifier.size(44.dp).pointerInput(entry, sameDay, items.toList()) {
+                            detectVerticalDragGestures(onDragStart = { offset = 0f }, onDragEnd = {
+                                val index = sameDay.indexOf(entry)
+                                val steps = (offset / 56.dp.toPx()).toInt()
+                                val target = sameDay[(index + steps).coerceIn(sameDay.indices)]
+                                if (target != entry) onChange(items.map {
+                                    when (it.id) {
+                                        entry.id -> it.rescheduled(target.scheduledDateTime()).copy(priorityOrder = target.priorityOrder)
+                                        target.id -> it.rescheduled(entry.scheduledDateTime()).copy(priorityOrder = entry.priorityOrder)
+                                        else -> it
+                                    }
+                                })
+                                offset = 0f
+                            }, onDragCancel = { offset = 0f }) { change, amount -> change.consume(); offset += amount }
+                        }.padding(8.dp))
+                } else Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             HorizontalDivider()
         }

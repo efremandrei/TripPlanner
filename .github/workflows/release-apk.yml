@@ -49,7 +49,7 @@ jobs:
           "$tools/aapt" dump badging TripPlanner-debug.apk > apk-metadata.txt
           grep -q "name='com.tripplanner.app' versionCode='$APP_BUILD' versionName='$APP_VERSION'" apk-metadata.txt
           mkdir -p release
-          cp TripPlanner-debug.apk "release/TripPlanner-v$APP_VERSION-build-$APP_BUILD-debug.apk"
+          cp TripPlanner-debug.apk "release/TripPlanner-v$APP_VERSION-build-$APP_BUILD-arm64-debug.apk"
           sha256sum release/*.apk > release/SHA256SUMS.txt
       - name: Publish signed release
         uses: ncipollo/release-action@v1
@@ -59,7 +59,7 @@ jobs:
           body: |
             Verified Android APK with the original signing certificate for in-place updates.
             Version ${{ env.APP_VERSION }}, build ${{ env.APP_BUILD }}.
-            See docs/redesign.md for functionality and verification details.
+            See docs/trip-planner-3.md for the new trip list, invitations and sync behavior.
           artifacts: release/*.apk,release/SHA256SUMS.txt
           allowUpdates: true
           replacesArtifacts: true

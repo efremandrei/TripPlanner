@@ -22,11 +22,11 @@ interface PoolItemDao {
         FROM pool_items
         INNER JOIN pool_memberships ON pool_memberships.item_id = pool_items.id
         INNER JOIN item_pools ON item_pools.id = pool_memberships.pool_id
-        WHERE item_pools.type = 'GENERAL'
+        WHERE item_pools.type = 'GENERAL' AND (pool_items.account_id IS NULL OR pool_items.account_id = :account)
         ORDER BY pool_memberships.priority_order ASC
         """
     )
-    fun observeGeneralPoolItems(): Flow<List<PoolItemEntity>>
+    fun observeGeneralPoolItems(account: String): Flow<List<PoolItemEntity>>
 
     @Query(
         """
@@ -57,6 +57,9 @@ interface PoolItemDao {
         name: String,
         type: TripObjectType
     ): PoolItemEntity?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM pool_memberships m JOIN item_pools p ON p.id=m.pool_id JOIN trip_sync s ON s.localId=p.trip_id WHERE m.item_id=:id)")
+    suspend fun partOfCloudTrip(id: Long): Boolean
 
     @Query("SELECT * FROM pool_items WHERE id = :itemId")
     suspend fun getItem(itemId: Long): PoolItemEntity?

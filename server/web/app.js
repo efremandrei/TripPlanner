@@ -223,25 +223,9 @@
     sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
     state.view = "trips";
     await loadPrivateData();
-    await acceptRequestedJoin();
+
     openRequestedTrip();
     paint();
-  }
-
-  async function acceptRequestedJoin() {
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get("join");
-    if (!token || !state.session?.token) return;
-    const joined = await api(`/join-links/${encodeURIComponent(token)}/accept`, { method: "POST" });
-    await loadPrivateData();
-    state.selectedId = joined.id;
-    const trip = state.trips.find(item => item.id === joined.id);
-    state.draft = trip ? parseSnapshot(trip) : null;
-    state.editTitle = trip?.title || joined.title;
-    params.delete("join");
-    const query = params.toString();
-    history.replaceState(null, "", `${window.location.pathname}${query ? `?${query}` : ""}`);
-    toast("You joined the trip and can edit it now.");
   }
 
   function openRequestedTrip() {
@@ -358,6 +342,7 @@
       <div id="page-status" class="status">${escapeHtml(state.error)}</div>
       ${state.view === "invites" ? `
         <div class="section-title"><h2>Invitations for you</h2></div>
+        <p class="item-meta">After joining, open Trip Planner 3.0 with this Google account to download the trip automatically.</p>
         ${inviteCards || `<div class="empty"><div class="emoji">📬</div><p>No trip invitations right now.</p></div>`}
       ` : `
         <div class="section-title"><h2>Your shared trips</h2><span class="hint">Only invited travelers can see these.</span>${state.session?.googleLinked ? `<button class="btn orange small" data-action="new-trip">＋ New trip</button>` : ""}</div>
@@ -433,7 +418,6 @@
       <div class="share-actions">
         <button class="btn soft small" data-action="copy-trip-link">Copy private link</button>
         <button class="btn ghost small" data-action="share-trip-link">Share link…</button>
-        ${owner ? `<button class="btn small" data-action="create-join-link">Create join link</button><button class="btn danger small" data-action="revoke-join-link">Revoke join link</button>` : ""}
       </div>
       <div class="item-meta">Invited travelers must sign in with the invited Google account before they can join. Email invitations are sent when email delivery is configured; otherwise they appear in their Tripper invitations.</div>
       ${owner ? `<form id="invite-form" class="invite-form"><input type="email" name="email" placeholder="theirname@gmail.com" required aria-label="Gmail address"><select name="role" aria-label="Access level"><option value="viewer">Read only</option><option value="editor">Read and write</option></select><button class="btn small" type="submit">Invite</button></form>
@@ -566,23 +550,6 @@
           toast("Private trip link copied. Only invited travelers can open it.");
         }
       }
-      if (action === "create-join-link") {
-        const trip = selectedTrip();
-        const result = await api(`/trips/${encodeURIComponent(trip.id)}/join-link`, { method: "POST" });
-        const url = new URL(result.url, window.location.origin).toString();
-        if (navigator.share) {
-          try { await navigator.share({ title: `Join my trip: ${trip.title}`, text: "Sign in or create an account to join and edit this trip.", url }); }
-          catch (error) { if (error.name !== "AbortError") throw error; }
-        } else {
-          await copyText(url);
-          toast("Join link copied. It expires in 30 days.");
-        }
-      }
-      if (action === "revoke-join-link") {
-        const trip = selectedTrip();
-        await api(`/trips/${encodeURIComponent(trip.id)}/join-link`, { method: "DELETE" });
-        toast("The trip join link was revoked.");
-      }
       if (action === "back-trips") {
         state.selectedId = null;
         state.draft = null;
@@ -599,7 +566,7 @@
           state.draft = parseSnapshot(joined);
           state.editTitle = joined.title;
         }
-        toast("You joined the trip.");
+        toast("You joined the trip. It will download to Trip Planner when you open Trip Planner 3.0 with this Google account.");
       }
       if (action === "edit-item") state.editItemId = id;
       if (action === "cancel-item-edit") state.editItemId = null;
@@ -726,7 +693,7 @@
       const snapshot = { ...state.draft, trip: { ...state.draft.trip, title: state.editTitle } };
       const updated = await api(`/trips/${encodeURIComponent(trip.id)}`, {
         method: "PUT",
-        body: JSON.stringify({ title: state.editTitle, revision: trip.revision, snapshot: JSON.stringify(snapshot) })
+        body: JSON.stringify({ title: state.editTitle, revision: trip.revision, serial_number: (trip.revision + 1).toString(16).toUpperCase(), snapshot: JSON.stringify(snapshot) })
       });
       state.trips = state.trips.map(item => item.id === updated.id ? updated : item);
       state.draft = parseSnapshot(updated);
@@ -794,7 +761,6 @@
         state.session = { ...state.session, ...await api("/session") };
         sessionStorage.setItem(SESSION_KEY, JSON.stringify(state.session));
         await loadPrivateData();
-        await acceptRequestedJoin();
       }
       catch (error) { state.error = error.message; }
       openRequestedTrip();

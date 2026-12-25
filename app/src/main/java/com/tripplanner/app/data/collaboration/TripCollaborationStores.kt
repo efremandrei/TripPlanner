@@ -11,11 +11,12 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONObject
 
-class TripCloudTokenStore(context: Context) {
+class TripCloudTokenStore(context: Context, private val account: String? = null) {
     private val preferences = context.applicationContext.getSharedPreferences("trip_cloud_session", Context.MODE_PRIVATE)
 
     @Synchronized
     fun get(): String? {
+        if (account != null && preferences.getString("account", null) != account) return null
         val encoded = preferences.getString(KEY_TOKEN, null) ?: return null
         return runCatching {
             val payload = Base64.decode(encoded, Base64.NO_WRAP)
@@ -30,18 +31,22 @@ class TripCloudTokenStore(context: Context) {
     }
 
     @Synchronized
-    fun save(token: String) {
+    fun save(token: String, owner: String) {
         require(token.isNotBlank())
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, loadOrCreateKey())
         val encrypted = cipher.doFinal(token.toByteArray(Charsets.UTF_8))
         val payload = byteArrayOf(cipher.iv.size.toByte()) + cipher.iv + encrypted
-        preferences.edit().putString(KEY_TOKEN, Base64.encodeToString(payload, Base64.NO_WRAP)).commit()
+        preferences.edit().putString("account", owner).putString(KEY_TOKEN, Base64.encodeToString(payload, Base64.NO_WRAP)).commit()
     }
 
     @Synchronized
     fun clear() {
-        preferences.edit().remove(KEY_TOKEN).commit()
+        preferences.edit().remove("account").remove(KEY_TOKEN).commit()
+    }
+
+    fun bindLegacy(owner: String) {
+        if (preferences.contains(KEY_TOKEN) && !preferences.contains("account")) preferences.edit().putString("account", owner).commit()
     }
 
     private fun loadOrCreateKey(): SecretKey {
@@ -78,24 +83,33 @@ data class LocalTripCloudLink(
 )
 
 class TripCloudLinkStore(context: Context) {
+    private val dao = (context.applicationContext as com.tripplanner.app.TripPlannerApplication).database.syncDao()
     private val preferences = context.applicationContext.getSharedPreferences("trip_cloud_links", Context.MODE_PRIVATE)
 
-    fun get(accountId: String, localTripId: Long): LocalTripCloudLink? =
-        read(accountId, localTripId)
+    suspend fun get(accountId: String, localTripId: Long): LocalTripCloudLink? =
+        dao.get(accountId, localTripId)?.let { decode(it.link) } ?: read(accountId, localTripId)
 
-    fun save(accountId: String, localTripId: Long, link: LocalTripCloudLink) {
+    suspend fun save(accountId: String, localTripId: Long, link: LocalTripCloudLink) {
         val objectIds = JSONObject()
         link.objectIds.forEach { (cloudId, localId) -> objectIds.put(cloudId, localId) }
-        preferences.edit().putString(key(accountId, localTripId), JSONObject()
+        val encoded = JSONObject()
             .put("remoteId", link.remoteId)
             .put("revision", link.revision)
             .put("role", link.role)
             .put("pendingConflict", link.pendingConflict)
             .put("objectIds", objectIds)
-            .toString()).apply()
+            .toString()
+        dao.put(SyncRecord(accountId, localTripId, encoded, checked = System.currentTimeMillis()))
     }
 
-    fun links(accountId: String): List<Pair<Long, LocalTripCloudLink>> =
+    suspend fun migrate(accountId: String) {
+        links(accountId).forEach { (id, link) ->
+            if (dao.get(accountId, id) == null) save(accountId, id, link)
+            remove(accountId, id)
+        }
+    }
+
+    private fun links(accountId: String): List<Pair<Long, LocalTripCloudLink>> =
         preferences.all.keys.asSequence()
             .filter { it.startsWith(prefix(accountId)) }
             .mapNotNull { key ->
@@ -104,8 +118,8 @@ class TripCloudLinkStore(context: Context) {
             }
             .toList()
 
-    fun findLocalTripId(accountId: String, remoteId: String): Long? =
-        links(accountId).firstOrNull { it.second.remoteId == remoteId }?.first
+    suspend fun findLocalTripId(accountId: String, remoteId: String): Long? =
+        dao.all(accountId).firstOrNull { decode(it.link)?.remoteId == remoteId }?.localId
 
     fun remove(accountId: String, localTripId: Long) {
         preferences.edit().remove(key(accountId, localTripId)).apply()
@@ -113,6 +127,11 @@ class TripCloudLinkStore(context: Context) {
 
     private fun read(accountId: String, localTripId: Long): LocalTripCloudLink? {
         val value = preferences.getString(key(accountId, localTripId), null) ?: return null
+        return decode(value)
+    }
+
+    fun decode(value: String?): LocalTripCloudLink? {
+        if (value == null) return null
         return runCatching {
             val json = JSONObject(value)
             val objectJson = json.optJSONObject("objectIds") ?: JSONObject()

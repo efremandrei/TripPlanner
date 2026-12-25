@@ -1,6 +1,6 @@
 package com.tripplanner.app.data.collaboration
 
-import android.util.Base64
+import android.net.Uri
 import android.util.Log
 import com.tripplanner.app.BuildConfig
 import java.io.BufferedReader
@@ -47,6 +47,7 @@ data class CloudTrip(
     val role: String,
     val members: List<CloudMember>,
     val pendingInvites: List<CloudInvite>,
+    val startDate: String = "", val endDate: String = "", val travelers: Int = members.size,
     val serialNumber: String = revision.toString(16).uppercase()
 )
 
@@ -89,11 +90,34 @@ class TripCollaborationApi {
         Unit
     }
 
-    suspend fun createTrip(token: String, title: String, snapshot: String): CloudTrip = withContext(Dispatchers.IO) {
+    suspend fun createTrip(token: String, title: String, snapshot: String, operation: String): CloudTrip = withContext(Dispatchers.IO) {
         parseTrip(request(
             "POST", "/api/v1/trips", token,
-            JSONObject().put("title", title).put("snapshot", snapshot)
+            JSONObject().put("operation_id", operation).put("title", title).put("snapshot", snapshot)
         ))
+    }
+
+    suspend fun catalog(token: String): List<CloudTrip> = withContext(Dispatchers.IO) {
+        try {
+            val rows = request("GET", "/api/v1/catalog", token).getJSONArray("trips")
+            (0 until rows.length()).map { parseTrip(rows.getJSONObject(it)) }
+        } catch (e: TripCollaborationApiException) {
+            if (e.statusCode != 404) throw e
+            listTrips(token)
+        }
+    }
+
+    suspend fun full(token: String, trip: CloudTrip): CloudTrip = withContext(Dispatchers.IO) {
+        if (trip.snapshot.isNotBlank()) trip
+        else parseTrip(request("GET", "/api/v1/trips/${trip.id.urlPathPart()}", token))
+    }
+
+    suspend fun decline(token: String, id: String) = withContext(Dispatchers.IO) {
+        request("POST", "/api/v1/invites/${id.urlPathPart()}/decline", token)
+    }
+
+    suspend fun permission(token: String, id: String, uid: String, role: String) = withContext(Dispatchers.IO) {
+        request("PUT", "/api/v1/trips/${id.urlPathPart()}/members/${uid.urlPathPart()}", token, JSONObject().put("role", role))
     }
 
     suspend fun listTrips(token: String): List<CloudTrip> = withContext(Dispatchers.IO) {
@@ -228,11 +252,15 @@ class TripCollaborationApi {
             val invite = pendingJson.getJSONObject(index)
             CloudInvite(invite.getString("id"), invite.getString("email"), invite.optString("role", "editor"))
         }
+        val dates = runCatching { JSONObject(json.optString("snapshot")).optJSONObject("trip") }.getOrNull()
         return CloudTrip(
+            startDate = json.optString("startDate", dates?.optString("startDate").orEmpty()),
+            endDate = json.optString("endDate", dates?.optString("endDate").orEmpty()),
+            travelers = json.optInt("travelers", members.size),
             id = json.getString("id"),
             ownerUid = json.getString("ownerUid"),
             title = json.getString("title"),
-            snapshot = json.getString("snapshot"),
+            snapshot = json.optString("snapshot"),
             revision = json.getLong("revision"),
             updatedAt = json.getLong("updatedAt"),
             role = json.getString("role"),
@@ -243,7 +271,7 @@ class TripCollaborationApi {
     }
 
     private fun String.urlPathPart(): String =
-        Base64.encodeToString(toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        Uri.encode(this)
 
     private companion object {
         const val TAG = "TripGoogleAuth"
