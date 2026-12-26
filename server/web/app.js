@@ -404,6 +404,10 @@
     </article>`;
   }
 
+  function paintPending(trip) {
+    return (trip.pendingInvites || []).map(invite => `<div class="invite-row"><span>${escapeHtml(invite.email)} · ${invite.role === "viewer" ? "Read only" : "Read and write"}</span><button class="btn ghost small" data-action="revoke-invite" data-id="${escapeHtml(invite.id)}">Cancel invite</button></div>`).join("") || "No pending invitations.";
+  }
+
   function paintTeam(trip) {
     const owner = trip.role === "owner";
     const members = (trip.members || []).map(member => `<div class="member-row">
@@ -411,7 +415,8 @@
       <div class="member-info"><strong>${escapeHtml(member.display_name || member.email)}</strong><small>${escapeHtml(member.email)} · ${{ owner: "Organizer", editor: "Can edit", viewer: "Read only" }[member.role] || "Member"}</small></div>
       ${owner && member.role !== "owner" ? `<button class="btn danger small" data-action="remove-member" data-id="${escapeHtml(member.uid)}" aria-label="Remove ${escapeHtml(member.email)}">Remove</button>` : ""}
     </div>`).join("");
-    const pending = (trip.pendingInvites || []).map(invite => `<div class="invite-row"><span>${escapeHtml(invite.email)} · ${invite.role === "viewer" ? "Read only" : "Read and write"}</span><button class="btn ghost small" data-action="revoke-invite" data-id="${escapeHtml(invite.id)}">Cancel invite</button></div>`).join("");
+    const pending = paintPending(trip);
+    // Team controls stay separate from unsaved itinerary edits.
     return `<section class="card">
       <div class="section-title" style="margin-top:0"><h2>Travelers</h2><span class="hint">${(trip.members || []).length} of 20</span></div>
       <div class="members">${members}</div>
@@ -419,9 +424,9 @@
         <button class="btn soft small" data-action="copy-trip-link">Copy private link</button>
         <button class="btn ghost small" data-action="share-trip-link">Share link…</button>
       </div>
-      <div class="item-meta">Invited travelers must sign in with the invited Google account before they can join. Email invitations are sent when email delivery is configured; otherwise they appear in their Tripper invitations.</div>
+      <div class="item-meta">Sharing a link alone does not invite anyone. Use Invite first, then ask them to sign in with that Google account and open Invitations.</div>
       ${owner ? `<form id="invite-form" class="invite-form"><input type="email" name="email" placeholder="theirname@gmail.com" required aria-label="Gmail address"><select name="role" aria-label="Access level"><option value="viewer">Read only</option><option value="editor">Read and write</option></select><button class="btn small" type="submit">Invite</button></form>
-        <div class="eyebrow">Waiting for them</div>${pending || `<div class="item-meta" style="margin-top:8px">No pending invitations.</div>`}` : `<div class="privacy"><span>✦</span><span>The organizer can invite or remove travelers.</span></div>`}
+        <div class="eyebrow">Waiting for them</div><div id="pending-invites" aria-live="polite">${pending}</div>` : `<div class="privacy"><span>✦</span><span>The organizer can invite or remove travelers.</span></div>`}
     </section>`;
   }
 
@@ -493,7 +498,12 @@
   }
 
   function bindEvents() {
-    root.querySelectorAll("[data-action]").forEach(element => {
+    bindActions(root);
+    bindForms();
+  }
+
+  function bindActions(container) {
+    container.querySelectorAll("[data-action]").forEach(element => {
       const action = element.dataset.action;
       const handler = event => handleAction(action, element.dataset.id, event);
       element.addEventListener("click", handler);
@@ -503,6 +513,9 @@
         });
       }
     });
+  }
+
+  function bindForms() {
     document.getElementById("create-trip-form")?.addEventListener("submit", createTrip);
     document.getElementById("auth-form")?.addEventListener("submit", submitLocalAccount);
     root.querySelectorAll("[data-auth-mode]").forEach(button => button.addEventListener("click", () => {
@@ -712,15 +725,36 @@
 
   async function invitePerson(event) {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
+    const element = event.currentTarget;
+    const button = element.querySelector("button");
+    if (button.disabled) return;
+    const form = new FormData(element);
     const trip = selectedTrip();
+    button.disabled = true;
+    button.textContent = "Saving…";
+    setError("");
     try {
       const invite = await api(`/trips/${encodeURIComponent(trip.id)}/invites`, {
         method: "POST", body: JSON.stringify({ email: String(form.get("email") || "").trim(), role: String(form.get("role") || "viewer") })
       });
-      await refreshSelectedTrip(trip.id);
-      toast(invite.emailSent ? "Invitation email sent." : "Invitation saved. Email delivery is not configured; it will appear in Tripper after Google sign-in.");
-    } catch (error) { setError(error.message); paint(); }
+      const current = state.trips.find(item => item.id === trip.id);
+      if (current) {
+        current.pendingInvites = [invite, ...(current.pendingInvites || []).filter(item => item.id !== invite.id)];
+        if (selectedTrip() === current) {
+          const list = document.getElementById("pending-invites");
+          list.innerHTML = paintPending(current);
+          bindActions(list);
+          element.reset();
+        }
+      }
+      toast(invite.emailSent ? "Invitation email sent." : "Saved in Tripper Invitations. No email was sent.");
+    } catch (error) {
+      setError(error.message);
+      toast(error.message);
+    } finally {
+      button.disabled = false;
+      button.textContent = "Invite";
+    }
   }
 
   async function refreshSelectedTrip(id) {

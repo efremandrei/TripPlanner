@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import asyncio
 import json
@@ -22,7 +23,7 @@ from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
 
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 BASE_PATH = "/tripper"
 API_PATH = f"{BASE_PATH}/api/v1"
 WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
@@ -400,6 +401,15 @@ def trip_response(db: sqlite3.Connection, trip_id: str, uid: str):
     }
 
 
+def canonical_id(value: str) -> str:
+    """Build 20 encoded UUID hex path segments as unpadded URL-safe Base64."""
+    if re.fullmatch(r"[A-Za-z0-9_-]{43}", value):
+        raw = base64.urlsafe_b64decode(value + "=")
+        if re.fullmatch(rb"[0-9a-f]{32}", raw) and base64.urlsafe_b64encode(raw)[:-1].decode() == value:
+            return raw.decode("ascii")
+    return value
+
+
 def require_trip_owner(db: sqlite3.Connection, trip_id: str, uid: str):
     trip = db.execute("SELECT owner_uid FROM trips WHERE id = ?", (trip_id,)).fetchone()
     if trip is None:
@@ -745,6 +755,7 @@ def create_trip(request: CreateTripRequest, user: CurrentUser):
 
 @app.put(f"{API_PATH}/trips/{{trip_id}}")
 def update_trip(trip_id: str, request: UpdateTripRequest, user: CurrentUser):
+    trip_id = canonical_id(trip_id)
     require_google_account(user)
     if len(request.snapshot.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
         raise HTTPException(status_code=413, detail="Trip is too large to share")
@@ -783,6 +794,7 @@ def update_trip(trip_id: str, request: UpdateTripRequest, user: CurrentUser):
 
 @app.post(f"{API_PATH}/trips/{{trip_id}}/invites")
 def create_invite(trip_id: str, request: InviteRequest, user: CurrentUser):
+    trip_id = canonical_id(trip_id)
     require_google_account(user)
     identifier = normalize_email(request.email)
     role = request.role.strip().lower()
@@ -790,6 +802,7 @@ def create_invite(trip_id: str, request: InviteRequest, user: CurrentUser):
         raise HTTPException(status_code=422, detail="Choose read-only or read-and-write access")
     now = int(time.time() * 1000)
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         require_trip_owner(db, trip_id, user["uid"])
         if identifier == user["email"].lower():
             raise HTTPException(status_code=409, detail="You already own this trip")
@@ -842,6 +855,8 @@ def list_trip_invites(trip_id: str, user: CurrentUser):
 
 @app.delete(f"{API_PATH}/trips/{{trip_id}}/invites/{{invite_id}}")
 def revoke_invite(trip_id: str, invite_id: str, user: CurrentUser):
+    trip_id = canonical_id(trip_id)
+    invite_id = canonical_id(invite_id)
     require_google_account(user)
     with database() as db:
         require_trip_owner(db, trip_id, user["uid"])
@@ -874,6 +889,7 @@ def list_my_invites(user: CurrentUser):
 
 @app.post(f"{API_PATH}/invites/{{invite_id}}/accept")
 def accept_invite(invite_id: str, user: CurrentUser):
+    invite_id = canonical_id(invite_id)
     require_google_account(user)
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
